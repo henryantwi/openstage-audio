@@ -8,3 +8,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 publish = false
+
+# Without optimization, the tests that play live audio are too slow to keep up.
+[profile.dev]
+opt-level = 1
