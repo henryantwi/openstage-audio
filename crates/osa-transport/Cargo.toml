@@ -1,0 +1,21 @@
+[package]
+name = "osa-transport"
+description = "Splits audio into OSA packets and puts it back together"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+osa-protocol = { path = "../osa-protocol" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+osa-test-signal = { path = "../osa-test-signal" }

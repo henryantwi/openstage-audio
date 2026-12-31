@@ -1,0 +1,25 @@
+//! Splits audio into OSA packets and puts it back together.
+//!
+//! This crate does no networking itself, so every kind of packet loss can be
+//! tested without a network.
+
+mod assembler;
+mod packetizer;
+mod player;
+mod priority;
+mod receiver;
+mod requester;
+mod resender;
+mod sender;
+
+pub use assembler::{Assembler, Audio};
+pub use packetizer::{Packetizer, StreamConfig};
+pub use player::{Player, PlayerStats};
+pub use priority::{prioritise_thread, stay_awake};
+pub use receiver::{Outcome, Report, StreamReceiver};
+pub use requester::{Requester, RequesterStats};
+pub use resender::Resender;
+pub use sender::StreamSender;
+
+/// The UDP port OSA uses unless told otherwise.
+pub const DEFAULT_PORT: u16 = 47_800;

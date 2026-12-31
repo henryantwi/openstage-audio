@@ -1,0 +1,19 @@
+[package]
+name = "osa-devices"
+description = "Lists audio devices and the configurations they report"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Needs LLVM/Clang and the Steinberg ASIO SDK. Set CPAL_ASIO_DIR to the SDK folder;
+# if it is unset, the build downloads the SDK from Steinberg by itself.
+asio = ["cpal/asio"]
+
+[dependencies]
+cpal = "0.18.2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"

@@ -1,0 +1,27 @@
+[package]
+name = "osa-asio-driver"
+description = "The OpenStage Audio device that DAWs see"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "osa_asio"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+osa-protocol = { path = "../osa-protocol" }
+osa-test-signal = { path = "../osa-test-signal" }
+osa-transport = { path = "../osa-transport" }
+rtrb = "0.4"
+socket2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_System_LibraryLoader",
+] }

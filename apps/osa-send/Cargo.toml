@@ -1,0 +1,20 @@
+[package]
+name = "osa-send"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# See scripts/build-asio.ps1.
+asio = ["osa-input/asio"]
+
+[dependencies]
+cpal = "0.18.2"
+ctrlc = "3.5"
+osa-input = { path = "../../crates/osa-input" }
+osa-protocol = { path = "../../crates/osa-protocol" }
+osa-test-signal = { path = "../../crates/osa-test-signal" }
+osa-transport = { path = "../../crates/osa-transport" }
+socket2 = "0.6"
