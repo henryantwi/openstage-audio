@@ -100,6 +100,8 @@ pub struct SendStats {
     pub bad_requests: AtomicU64,
     /// Packets the system refused to send.
     pub failed: AtomicU64,
+    /// New packets that the system refused to send to everybody.
+    pub unsent: AtomicU64,
     /// Long pauses of the sending thread.
     pub pauses: AtomicU64,
 }
@@ -152,13 +154,21 @@ pub fn send(
     let mut totals = Totals::default();
     let (mut listeners, mut version) = (Vec::<Listener>::new(), None);
     let (mut bytes, mut last_error) = (0, None);
+    // Returns whether it worked.
     let mut send = |packet: &[u8], outbox: &mut Outbox| match outbox.send(packet) {
-        Ok(()) => bytes += packet.len() as u64,
+        Ok(()) => {
+            bytes += packet.len() as u64;
+            true
+        }
         Err(err) => {
             stats.failed.fetch_add(1, Relaxed);
             last_error = Some(err);
+            false
         }
     };
+    // Of those who get nothing more. Calling back what is still on the way would hold
+    // up the others, and the system soon gives up on it by itself.
+    let mut ending = Vec::<Outbox>::new();
 
     prioritise_thread();
     let block_frames = u64::from(job.config.frames_per_packet);
@@ -183,12 +193,16 @@ pub fn send(
         let newest = job.targets.version.load(Acquire);
         if version != Some(newest) {
             version = Some(newest);
-            update(&mut listeners, job.targets.list(), &job.socket);
+            let gone = update(&mut listeners, job.targets.list(), &job.socket);
+            ending.extend(gone.into_iter().map(|listener| listener.outbox));
         }
         // This thread checks the time itself, so that audio stops even if whatever
         // keeps the list has failed.
         let now = Instant::now();
-        listeners.retain(|listener| listener.until.is_none_or(|until| now < until));
+        let over = |listener: &mut Listener| listener.until.is_some_and(|until| now >= until);
+        let gone = listeners.extract_if(.., over);
+        ending.extend(gone.map(|listener| listener.outbox));
+        ending.retain_mut(|outbox| !outbox.is_empty());
 
         source.tick();
         while blocks < job.total_blocks
@@ -198,11 +212,16 @@ pub fn send(
             match piece {
                 Piece::Audio(block) => {
                     let count = |packet: &[u8]| {
-                        if !listeners.is_empty() {
-                            stats.packets.fetch_add(1, Relaxed);
+                        if listeners.is_empty() {
+                            return;
                         }
+                        stats.packets.fetch_add(1, Relaxed);
+                        let mut sent = false;
                         for listener in &mut listeners {
-                            send(packet, &mut listener.outbox);
+                            sent |= send(packet, &mut listener.outbox);
+                        }
+                        if !sent {
+                            stats.unsent.fetch_add(1, Relaxed);
                         }
                     };
                     stream
@@ -239,7 +258,9 @@ pub fn send(
                 break;
             }
             let Listener { asked, outbox, .. } = listener;
-            let resent = stream.resend(asked, |packet| send(packet, outbox));
+            let resent = stream.resend(asked, |packet| {
+                send(packet, outbox);
+            });
             stats.resent.fetch_add(resent as u64, Relaxed);
         }
     }
@@ -252,11 +273,12 @@ pub fn send(
 }
 
 /// Takes over a new list, without forgetting what those who stay have asked for.
+/// Returns the others.
 fn update(
     listeners: &mut Vec<Listener>,
     list: Vec<(SocketAddr, Option<Instant>)>,
     socket: &Arc<UdpSocket>,
-) {
+) -> Vec<Listener> {
     let mut old = std::mem::take(listeners);
     for (address, until) in list {
         let known = old.iter().position(|listener| listener.address == address);
@@ -269,6 +291,7 @@ fn update(
         });
         listeners.push(Listener { until, ..listener });
     }
+    old
 }
 
 #[cfg(test)]
@@ -420,5 +443,66 @@ mod tests {
         assert!(stranger.recv(&mut [0; 1452]).is_err());
         assert_eq!(stats.resent.into_inner(), 3);
         assert_eq!(stats.bad_requests.into_inner(), 1);
+    }
+
+    /// When the time of a computer that is gone is up, a lot is still on the way to it.
+    /// See the test of `Outbox` for what to give in OSA_GONE.
+    #[test]
+    #[ignore = "needs a network"]
+    fn giving_up_on_a_computer_holds_nobody_up() {
+        struct Silence(bool);
+        impl Source for Silence {
+            fn tick(&mut self) {
+                self.0 = true;
+            }
+
+            fn max_lag(&self) -> Duration {
+                Duration::from_millis(500)
+            }
+
+            fn read(&mut self) -> Option<Piece<'_>> {
+                std::mem::take(&mut self.0).then_some(Piece::Audio(&[0; 48 * 48]))
+            }
+        }
+
+        let gone: SocketAddr = std::env::var("OSA_GONE").unwrap().parse().unwrap();
+        let (port, here) = (
+            Port::open("0.0.0.0:0".parse().unwrap()).unwrap(),
+            receiver(),
+        );
+        port.targets.set_fixed(here.local_addr().unwrap());
+        let (_, _, job) = device(&port, 6000);
+        let job = Job {
+            config: StreamConfig {
+                channels: 48,
+                ..job.config
+            },
+            source_timeout: None,
+            ..job
+        };
+        let started = Instant::now();
+        let gaps = std::thread::spawn(move || {
+            prioritise_thread();
+            let (mut last, mut gaps) = (Instant::now(), Vec::new());
+            while here.recv(&mut [0; MAX_PACKET_LEN]).is_ok() {
+                gaps.push((last.elapsed(), started.elapsed()));
+                last = Instant::now();
+            }
+            gaps
+        });
+        // A new one is given up on every half second, as it is not always that many.
+        let until = |n| started + Duration::from_millis(1500 + 500 * n);
+        let address = |n| SocketAddr::new(gone.ip(), gone.port() + n);
+        let leased = (0..8).map(|n| (address(n), until(u64::from(n)))).collect();
+        port.targets.set_leased(leased);
+        let (stats, quit) = (SendStats::default(), AtomicBool::new(false));
+        send(Silence(false), &job, &port.requests(), &stats, &quit);
+        let mut gaps = gaps.join().unwrap();
+        gaps.retain(|(_, when)| *when > Duration::from_secs(1));
+        gaps.sort();
+        let failed = stats.failed.into_inner();
+        println!("{failed} failed, longest gaps {:?}", gaps.last_chunk::<5>());
+        assert_eq!(stats.unsent.into_inner(), 0);
+        assert!(gaps.last().unwrap().0 < Duration::from_millis(15));
     }
 }

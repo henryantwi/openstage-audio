@@ -9,8 +9,9 @@ use osa_protocol::{Announcement, StreamRef};
 pub(crate) const GONE_AFTER: f64 = 7.0;
 const MAX_PEERS: usize = 64;
 const MAX_ADDRESSES: usize = 8;
-/// How many goodbyes to remember.
+/// How many goodbyes to remember, and how many runs of one program.
 const MAX_GONE: usize = 64;
+const MAX_RUNS: usize = 64;
 
 /// A network connection of this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +65,9 @@ impl Adapter {
 pub(crate) struct Peer {
     pub device_id: u64,
     pub port: u16,
-    pub run_id: u32,
+    /// The runs that were heard of lately, and when. All but one are over, or only
+    /// recordings. Nobody can tell which, so each of them only ends itself.
+    runs: Vec<(u32, f64)>,
     pub sources: u16,
     pub sinks: u16,
     pub name: String,
@@ -89,6 +92,23 @@ pub(crate) struct Peers {
     gone: VecDeque<(u64, u16, u32)>,
 }
 
+/// Notes when something was heard, and forgets what was not heard lately, or the
+/// oldest if there are too many. Returns whether it is new.
+fn note<T: PartialEq>(list: &mut Vec<(T, f64)>, value: T, now: f64, most: usize) -> bool {
+    list.retain(|(other, heard)| *other == value || now - heard < GONE_AFTER);
+    if let Some((_, heard)) = list.iter_mut().find(|(known, _)| *known == value) {
+        *heard = now;
+        return false;
+    }
+    if list.len() == most {
+        let heard = list.iter().enumerate();
+        let oldest = heard.min_by(|(_, a), (_, b)| a.1.total_cmp(&b.1));
+        list.remove(oldest.map_or(0, |(index, _)| index));
+    }
+    list.push((value, now));
+    true
+}
+
 impl Peers {
     /// Takes an announcement with a valid signature. Returns the program if it runs,
     /// and whether anything about how to reach it is new.
@@ -100,8 +120,13 @@ impl Peers {
         let run = (announcement.device_id, announcement.address.port(), run_id);
         if announcement.leaving {
             // Only this run. Anyone can repeat the goodbye of an earlier one.
-            self.list
-                .retain(|peer| !is_it(peer) || peer.run_id != run_id);
+            if let Some(index) = self.list.iter().position(is_it) {
+                let runs = &mut self.list[index].runs;
+                runs.retain(|&(id, heard)| id != run_id && now - heard < GONE_AFTER);
+                if runs.is_empty() {
+                    self.list.remove(index);
+                }
+            }
             if !self.gone.contains(&run) {
                 if self.gone.len() == MAX_GONE {
                     self.gone.pop_front();
@@ -126,7 +151,7 @@ impl Peers {
             self.list.push(Peer {
                 device_id: announcement.device_id,
                 port: announcement.address.port(),
-                run_id: announcement.run_id,
+                runs: Vec::new(),
                 sources: 0,
                 sinks: 0,
                 name: String::new(),
@@ -137,28 +162,14 @@ impl Peers {
             self.list.len() - 1
         });
         let peer = &mut self.list[index];
-        new |= peer.run_id != announcement.run_id || peer.sources != announcement.sources;
-        peer.run_id = announcement.run_id;
+        new |= peer.sources != announcement.sources;
+        new |= note(&mut peer.runs, run_id, now, MAX_RUNS);
         peer.sources = announcement.sources;
         peer.sinks = announcement.sinks;
         peer.name.clone_from(&announcement.name);
         peer.heard = now;
         let ip = *announcement.address.ip();
-        peer.addresses
-            .retain(|&(other, heard)| other == ip || now - heard < GONE_AFTER);
-        match peer.addresses.iter_mut().find(|(known, _)| *known == ip) {
-            Some((_, heard)) => *heard = now,
-            None => {
-                new = true;
-                if peer.addresses.len() == MAX_ADDRESSES {
-                    let heard = peer.addresses.iter().enumerate();
-                    let oldest = heard.min_by(|(_, a), (_, b)| a.1.total_cmp(&b.1));
-                    let oldest = oldest.map_or(0, |(index, _)| index);
-                    peer.addresses.remove(oldest);
-                }
-                peer.addresses.push((ip, now));
-            }
-        }
+        new |= note(&mut peer.addresses, ip, now, MAX_ADDRESSES);
         Some((peer, new))
     }
 

@@ -448,6 +448,53 @@ fn a_cable_from_the_router_hardly_interrupts() {
     }
 }
 
+/// One that plays is worth more than two that break up.
+#[test]
+fn the_network_limit_counts_for_those_who_move() {
+    let speed = |mut plug: Plug, mbit: u64| {
+        plug.adapter.speed = mbit * 1_000_000;
+        plug
+    };
+    for seed in 0..50 {
+        // A slow cable next to fast Wi-Fi.
+        let wifi = [10, 20, 21].map(|n| [speed(wifi(n), 1200)]);
+        let mut world = World::new(seed, &[&wifi[0], &wifi[1], &wifi[2]]);
+        world.start_all();
+        world.run(20.0);
+        for (index, n) in [10, 20, 21].into_iter().enumerate() {
+            let cable = speed(direct_cable(n), 100);
+            world.programs[index].plugs.push(cable);
+        }
+        let silence = world.longest_silence(1, 60.0);
+        assert!(silence < 1.0, "seed {seed}: {silence}");
+        let on_the_cable = [1, 2].map(|index| world.on_the_cable(index));
+        assert_eq!(on_the_cable.iter().filter(|on| **on).count(), 1);
+        let playing = [1, 2].map(|index| world.view(index).status);
+        assert_eq!(playing, [SinkStatus::Playing; 2], "seed {seed}");
+    }
+    for seed in 0..50 {
+        // A fast cable fails, and the Wi-Fi only carries one.
+        let plugs = [10, 20, 21].map(|n| [wifi(n), direct_cable(n)]);
+        let mut world = World::new(seed, &[&plugs[0], &plugs[1], &plugs[2]]);
+        world.start_all();
+        world.run(20.0);
+        assert_eq!(world.programs[SOURCE].targets.len(), 2);
+        for program in &mut world.programs {
+            program.plugs[1].up = false;
+        }
+        world.run(40.0);
+        assert_eq!(world.programs[SOURCE].targets.len(), 1, "seed {seed}");
+        let refused = (1..3).filter(|&n| world.view(n).reason == Some(Outcome::TooSlow));
+        assert_eq!(refused.count(), 1, "seed {seed}");
+        for program in &mut world.programs {
+            program.plugs[1].up = true;
+        }
+        world.run(60.0);
+        let playing = [1, 2].map(|index| world.view(index).status);
+        assert_eq!(playing, [SinkStatus::Playing; 2], "seed {seed}");
+    }
+}
+
 #[test]
 fn the_network_limit_counts_before_the_device_is_open() {
     for device_first in [true, false] {

@@ -1,36 +1,54 @@
-//! Gets going again when an audio driver hangs.
+//! Gets going again when an audio driver hangs or crashes.
 //!
 //! Some drivers never return when they are told to close a device that was unplugged,
-//! or to open one that is not there. Nothing inside this program can end that, so it
-//! starts itself again and ends.
+//! or to open one that is not there. Nothing inside a program can end that. So the
+//! work is done by a second copy of this program, the worker. The first one only
+//! watches it, and starts another if it ends like that.
 
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::process::{Child, Command, ExitCode, ExitStatus};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::screen::{self, warn};
 
-/// Tells the new program that the old one may still have its port.
-const RESTARTED: &str = "OSA_RESTARTED";
+/// Makes a program the worker. This says for how many seconds there have been workers.
+const WORKER: &str = "OSA_WORKER";
+/// How a worker ends that wants to be replaced. Nothing else uses this number.
+pub const AGAIN: u32 = 0x4F53_4101;
+/// How a program ends that was stopped with Ctrl+C before it could prepare for that.
+const INTERRUPTED: u32 = 0xC000_013A;
+/// Rust ends programs like this when there is a mistake in them.
+const PANICKED: u32 = 101;
+/// A pause before replacing a worker that crashed, which may happen again at once.
+const PAUSE: Duration = Duration::from_secs(2);
+/// How long a worker may take to end after Ctrl+C.
+const PATIENCE: Duration = Duration::from_secs(10);
 
-/// Whether this program was started by itself.
-pub fn is_again() -> bool {
-    std::env::var_os(RESTARTED).is_some()
+/// For how many seconds the workers before this one have run, or None if this is none.
+pub fn worked_before() -> Option<f64> {
+    std::env::var(WORKER).ok()?.parse().ok()
 }
 
-/// Runs `work`. If that takes longer than `limit`, this program ends, and starts again
-/// if `again` says so then.
+/// Runs `work`. If that takes longer than `limit`, this program ends with the code that
+/// `code` gives then.
 pub fn unless_stuck<T>(
     limit: Duration,
-    again: &(dyn Fn() -> bool + Sync),
+    code: &(dyn Fn() -> u32 + Sync),
     work: impl FnOnce() -> T,
 ) -> T {
     let (done, waiting) = channel::<()>();
     std::thread::scope(|scope| {
         scope.spawn(move || {
             if waiting.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
-                start_over(again());
+                let code = code();
+                warn(match code {
+                    AGAIN => "The audio driver hangs. Starting again.",
+                    _ => "The audio driver hangs. Ending anyway.",
+                });
+                screen::finish();
+                end(code)
             }
         });
         // Also ends the thread above if this panics.
@@ -39,109 +57,265 @@ pub fn unless_stuck<T>(
     })
 }
 
-fn start_over(again: bool) -> ! {
-    warn("The audio driver hangs.");
-    if again {
-        warn("Starting again.");
-        let program = std::env::current_exe();
-        let arguments = std::env::args_os().skip(1);
-        let started = program.and_then(|program| {
-            let mut command = Command::new(program);
-            command.args(arguments).env(RESTARTED, "1").spawn()
-        });
-        if let Err(err) = started {
-            warn(format!("That did not work: {err}"));
-        }
-    }
-    screen::finish();
-    end()
-}
-
 /// Ends at once, without asking the driver's DLL to clean up, as that may hang too.
 #[cfg(windows)]
-fn end() -> ! {
+fn end(code: u32) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     // SAFETY: plain system calls. Everything this program has is freed by the system.
-    unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
     std::process::abort()
 }
 
 #[cfg(not(windows))]
-fn end() -> ! {
+fn end(_: u32) -> ! {
     std::process::abort()
 }
 
-/// Opens a port. After a restart, this waits for the old program to end. That can take
-/// long if its driver is stuck inside Windows.
-pub fn wait_for_port<T>(
-    quit: &AtomicBool,
-    open: impl Fn() -> Result<T, String>,
-) -> Result<T, String> {
-    let mut tries = 0;
-    loop {
-        let result = open();
-        let Err(problem) = &result else {
-            return result;
-        };
-        if !is_again() || quit.load(Relaxed) {
-            return result;
-        }
-        tries += 1;
-        if tries == 30 {
-            warn(format!(
-                "{problem}\nThat may be this program itself, from before. Waiting for it to end."
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(100));
+/// Whether a worker that ended like this has to be replaced, and at once or later.
+fn replace(status: ExitStatus) -> Option<Duration> {
+    // Other systems give no code if it crashed.
+    let code = status.code().map_or(PANICKED, |code| code as u32);
+    match code {
+        AGAIN => Some(Duration::ZERO),
+        INTERRUPTED => None,
+        // Windows uses this range for programs that crash.
+        PANICKED | 0xC000_0000..0xD000_0000 => Some(PAUSE),
+        _ => None,
     }
 }
 
-#[cfg(test)]
+/// Does the work in workers until one ends as it should, and then ends like that.
+pub fn supervise() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let interrupts = Arc::new(AtomicU32::new(0));
+    let on_ctrl_c = Arc::clone(&interrupts);
+    // The worker gets it too. This one has to stay until that has ended, or else the
+    // console would be given back too early.
+    ctrlc::set_handler(move || {
+        on_ctrl_c.fetch_add(1, Relaxed);
+    })?;
+    let program = std::env::current_exe()?;
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let run = |seconds: f64| {
+        let mut command = Command::new(&program);
+        command.args(&arguments).env(WORKER, seconds.to_string());
+        command.spawn()
+    };
+    watch(run, &interrupts)
+}
+
+fn watch(
+    run: impl Fn(f64) -> std::io::Result<Child>,
+    interrupts: &AtomicU32,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let started = Instant::now();
+    let interrupted = || interrupts.load(Relaxed) > 0;
+    let group = group::Group::new();
+    loop {
+        let mut worker = run(started.elapsed().as_secs_f64())?;
+        group.add(&worker);
+        let mut asked = None;
+        let status = loop {
+            if let Some(status) = worker.try_wait()? {
+                break status;
+            }
+            if interrupted() {
+                let asked = *asked.get_or_insert_with(Instant::now);
+                // A driver that is stuck inside Windows can keep it from ever ending.
+                if interrupts.load(Relaxed) > 1 || asked.elapsed() > PATIENCE {
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        match replace(status) {
+            Some(pause) if !interrupted() => {
+                if !pause.is_zero() {
+                    warn(format!("It crashed ({status}). Starting again."));
+                }
+                let ended = Instant::now();
+                while ended.elapsed() < pause && !interrupted() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if interrupted() {
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
+            _ if status.success() => return Ok(ExitCode::SUCCESS),
+            _ => return Ok(ExitCode::FAILURE),
+        }
+    }
+}
+
+/// Ends the worker when this program ends, even if somebody ends it by force.
+/// Otherwise it would go on unseen, and keep the device.
+#[cfg(windows)]
+mod group {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr::null;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    pub struct Group(HANDLE);
+
+    impl Group {
+        /// Without a group, everything else still works.
+        pub fn new() -> Self {
+            // SAFETY: zero is a valid value for every field, and the pointer and the
+            // size describe `limits`.
+            unsafe {
+                let job = CreateJobObjectW(null(), null());
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    size_of_val(&limits) as u32,
+                );
+                Self(job)
+            }
+        }
+
+        pub fn add(&self, worker: &Child) {
+            // SAFETY: both handles are open.
+            unsafe { AssignProcessToJobObject(self.0, worker.as_raw_handle()) };
+        }
+    }
+
+    impl Drop for Group {
+        fn drop(&mut self) {
+            // SAFETY: nobody else closes it.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod group {
+    pub struct Group;
+
+    impl Group {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn add(&self, _: &std::process::Child) {}
+    }
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::time::Instant;
+    use std::path::{Path, PathBuf};
 
-    const LIMIT: Duration = Duration::from_secs(1);
+    const LIMIT: Duration = Duration::from_millis(500);
+    /// What the worker, which is this test again, should do each time.
+    const PLAN: &str = "OSA_TEST_PLAN";
+    /// Where it says that it ran.
+    const REPORT: &str = "OSA_TEST_REPORT";
 
-    /// Where the program under test, which is this one, says that it was started again.
-    const REPORT: &str = "OSA_TEST_HANG";
+    fn play_the_worker(plan: &str) {
+        let report = PathBuf::from(std::env::var_os(REPORT).unwrap());
+        let before = std::fs::read_to_string(&report).unwrap_or_default();
+        let times = before.lines().count();
+        let line = format!("{} {}\n", std::process::id(), worked_before().unwrap());
+        std::fs::write(&report, before + &line).unwrap();
+        match plan.split(' ').nth(times).unwrap() {
+            "hang" => unless_stuck(LIMIT, &|| AGAIN, || {
+                std::thread::sleep(Duration::from_secs(3600));
+            }),
+            "hang-at-the-end" => unless_stuck(LIMIT, &|| 0, || {
+                std::thread::sleep(Duration::from_secs(3600));
+            }),
+            "crash" => end(0xC000_0005),
+            "fail" => end(1),
+            "wait" => std::thread::sleep(Duration::from_secs(3600)),
+            "work" => assert_eq!(unless_stuck(LIMIT, &|| AGAIN, || 5), 5),
+            other => unreachable!("{other}"),
+        }
+    }
+
+    /// Runs the test with this name as the worker. Returns what the supervisor says and
+    /// for how long each worker found the work to have gone on.
+    fn supervise(plan: &str, interrupts: &AtomicU32, report: &Path) -> (ExitCode, Vec<f64>) {
+        let _ = std::fs::remove_file(report);
+        let run = |seconds: f64| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "restart::tests::workers_are_replaced_if_needed"])
+                .env(WORKER, seconds.to_string())
+                .env(PLAN, plan)
+                .env(REPORT, report);
+            command.spawn()
+        };
+        let code = watch(run, interrupts).unwrap();
+        let text = std::fs::read_to_string(report).unwrap();
+        let times = text.lines().map(|line| line.split_once(' ').unwrap().1);
+        (code, times.map(|time| time.parse().unwrap()).collect())
+    }
 
     #[test]
-    fn a_driver_that_hangs_does_not_end_the_show() {
-        let name = "restart::tests::a_driver_that_hangs_does_not_end_the_show";
-        if let Some(report) = std::env::var_os(REPORT) {
-            if is_again() {
-                std::fs::write(report, std::process::id().to_string()).unwrap();
-                return;
-            }
-            unless_stuck(LIMIT, &|| true, || {
-                std::thread::sleep(Duration::from_secs(3600));
+    fn workers_are_replaced_if_needed() {
+        if let Ok(plan) = std::env::var(PLAN) {
+            return play_the_worker(&plan);
+        }
+        let report = std::env::temp_dir().join(format!("osa-workers-{}", std::process::id()));
+        let never = AtomicU32::new(0);
+        let (code, times) = supervise("hang crash hang work", &never, &report);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(times.len(), 4);
+        assert!(times.is_sorted() && times[0] < 0.5 && times[3] > 3.0);
+        for (plan, expected) in [
+            ("hang fail", ExitCode::FAILURE),
+            ("hang-at-the-end", ExitCode::SUCCESS),
+        ] {
+            let (code, times) = supervise(plan, &never, &report);
+            assert_eq!((code, times.len()), (expected, plan.split(' ').count()));
+        }
+        // Ctrl+C twice, while it does not react. It must not stay behind.
+        let twice = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !std::fs::exists(&report).unwrap() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                twice.store(2, Relaxed);
             });
-        }
-        // Nothing happens if it does not hang.
-        assert_eq!(unless_stuck(LIMIT, &|| true, || 5), 5);
-
-        let report: PathBuf = std::env::temp_dir().join(format!("osa-hang-{}", std::process::id()));
+            std::fs::remove_file(&report).unwrap();
+            let (code, _) = supervise("wait", &twice, &report);
+            assert_eq!(code, ExitCode::FAILURE);
+        });
+        let text = std::fs::read_to_string(&report).unwrap();
+        let worker = text.split_once(' ').unwrap().0;
         let started = Instant::now();
-        let mut program = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name])
-            .env(REPORT, &report)
-            .spawn()
-            .unwrap();
-        let first = program.id();
-        assert!(!program.wait().unwrap().success());
-        assert!(started.elapsed() < LIMIT + Duration::from_secs(5));
-        while !report.exists() {
-            assert!(
-                started.elapsed() < Duration::from_secs(20),
-                "it did not start again"
-            );
-            std::thread::sleep(Duration::from_millis(50));
+        while is_running(worker.parse().unwrap()) {
+            assert!(started.elapsed() < Duration::from_secs(5), "it stayed");
+            std::thread::sleep(Duration::from_millis(20));
         }
-        std::thread::sleep(Duration::from_millis(100));
-        let second: u32 = std::fs::read_to_string(&report).unwrap().parse().unwrap();
-        assert_ne!(first, second);
         std::fs::remove_file(report).unwrap();
+    }
+
+    fn is_running(id: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        // SAFETY: the handle is only used while it is open.
+        unsafe {
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+            if process.is_null() {
+                return false;
+            }
+            let state = WaitForSingleObject(process, 0);
+            CloseHandle(process);
+            state == WAIT_TIMEOUT
+        }
     }
 }

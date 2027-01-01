@@ -295,8 +295,11 @@ impl Engine {
     }
 
     pub fn dispose_buffers(&self) -> AsioError {
+        // Once it has stopped, another thread may free `self`.
+        let shared = Arc::clone(&self.shared);
         self.stop();
-        match self.state().buffers.take() {
+        let buffers = shared.state().buffers.take();
+        match buffers {
             Some(_) => ASE_OK,
             None => ASE_INVALID_MODE,
         }
@@ -335,7 +338,8 @@ impl Engine {
         }
     }
 
-    /// Stops the audio thread. No callback runs after this returns.
+    /// Stops the audio thread. No callback runs after this returns. That is not promised
+    /// if two threads call this at the same time, which hosts must not do.
     pub fn stop(&self) -> AsioError {
         let shared = Arc::clone(&self.shared);
         let mut state = shared.settled();

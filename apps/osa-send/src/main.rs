@@ -9,7 +9,6 @@ mod screen;
 mod tones;
 
 use std::error::Error;
-use std::io::IsTerminal;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -47,9 +46,10 @@ const STREAM_ID: u16 = 0;
 /// How often to look for a device that is gone.
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 /// A driver that takes longer than this to close or open a device hangs. Opening one
-/// can rightly take a while.
+/// can rightly take a while. The first time, somebody may have to answer a question.
 const CLOSING_TIMEOUT: Duration = Duration::from_secs(5);
 const OPENING_TIMEOUT: Duration = Duration::from_secs(30);
+const FIRST_TIMEOUT: Duration = Duration::from_secs(120);
 
 const USAGE: &str = "\
 Sends every input channel of an audio device to other computers.
@@ -89,15 +89,12 @@ struct Options {
 }
 
 fn main() -> ExitCode {
-    let result = run();
-    if let Err(err) = &result {
+    let code = run().unwrap_or_else(|err| {
         warn(format!("error: {err}"));
-    }
+        ExitCode::FAILURE
+    });
     screen::finish();
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
-    }
+    code
 }
 
 fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>> {
@@ -220,8 +217,8 @@ impl Capture {
     /// Shows levels until sending ends or the device fails.
     fn watch(&self, sending: &SendStats, outlet: &Outlet, ended: impl Fn() -> bool) {
         let started = Instant::now();
-        let live = std::io::stdout().is_terminal();
-        let mut failed_before = 0;
+        let live = screen::can_replace();
+        let (mut failed_before, mut unsent_before) = (0, 0);
         let mut log = Log::default();
         while !ended() && self.fatal.get().is_none() {
             std::thread::sleep(Duration::from_millis(200));
@@ -232,11 +229,14 @@ impl Capture {
             let mut rows = meter_rows(&self.stats.take_live_peaks());
             rows.push(outlet.describe());
             let failed = sending.failed.load(Relaxed);
+            let unsent = sending.unsent.load(Relaxed);
             let mut trouble = String::new();
-            if failed > failed_before {
+            if unsent > unsent_before {
                 trouble += "NETWORK DOWN, ";
+            } else if failed > failed_before {
+                trouble += "ONE COMPUTER CANNOT BE REACHED, ";
             }
-            failed_before = failed;
+            (failed_before, unsent_before) = (failed, unsent);
             if failed > 0 {
                 trouble += &format!("{failed} packets not sent, ");
             }
@@ -290,7 +290,7 @@ enum Outlet {
 }
 
 impl Outlet {
-    fn open(options: &Options, quit: &AtomicBool) -> Result<Self> {
+    fn open(options: &Options) -> Result<Self> {
         let Some(target) = options.target else {
             let source = SourceConfig {
                 stream_id: STREAM_ID,
@@ -298,13 +298,11 @@ impl Outlet {
                 channels: 0,
                 sample_rate: SAMPLE_RATE,
             };
-            let config = || NetworkConfig {
+            return Ok(Self::Managed(Network::start(NetworkConfig {
                 port: options.port,
                 sink: None,
-                source: Some(source.clone()),
-            };
-            let network = restart::wait_for_port(quit, || Network::start(config()))?;
-            return Ok(Self::Managed(network));
+                source: Some(source),
+            })?));
         };
         let any = match target {
             SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
@@ -356,10 +354,10 @@ impl Log {
     }
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<ExitCode> {
     let Some(options) = parse_options(std::env::args().skip(1))? else {
         say!("{USAGE}");
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     };
     if options.only_check {
         // Whether the device is there does not matter, as it may come later.
@@ -367,9 +365,44 @@ fn run() -> Result<()> {
             Some(host) if !is_available(host) => {
                 Err(format!("this osa-send was built without {}", host.to_uppercase()).into())
             }
-            _ => Ok(()),
+            _ => Ok(ExitCode::SUCCESS),
         };
     }
+    let before = restart::worked_before();
+    if options.target.is_none() && before.is_none() {
+        return restart::supervise();
+    }
+    work(&options, before.unwrap_or(0.0))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// How sending is going.
+struct Progress {
+    quit: Arc<AtomicBool>,
+    /// When to stop.
+    end: Option<Instant>,
+    /// Whether opening the device was tried before.
+    tried: bool,
+}
+
+impl Progress {
+    fn left(&self) -> Option<Duration> {
+        let end = self.end?;
+        Some(end.saturating_duration_since(Instant::now()))
+    }
+
+    fn time_is_up(&self) -> bool {
+        self.left() == Some(Duration::ZERO)
+    }
+
+    fn quit(&self) -> bool {
+        self.quit.load(Relaxed)
+    }
+}
+
+/// Sends until the time is up or Ctrl+C. `before` is for how many seconds this has gone
+/// on already.
+fn work(options: &Options, before: f64) -> Result<()> {
     let quit = Arc::new(AtomicBool::new(false));
     let on_ctrl_c = Arc::clone(&quit);
     ctrlc::set_handler(move || {
@@ -380,23 +413,25 @@ fn run() -> Result<()> {
     })?;
     stay_awake();
 
-    let outlet = Outlet::open(&options, &quit)?;
-    let started = Instant::now();
-    let left = || options.seconds.map(|s| s - started.elapsed().as_secs_f64());
+    let outlet = Outlet::open(options)?;
+    let left = options.seconds.map(|seconds| (seconds - before).max(0.0));
+    let left = left.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+    let mut progress = Progress {
+        quit,
+        end: left.and_then(|left| Instant::now().checked_add(left)),
+        tried: before > 0.0,
+    };
     if let Outlet::Fixed(..) = outlet {
-        return send_once(&options, &outlet, options.seconds, &quit, &mut false);
+        return send_once(options, &outlet, &mut progress);
     }
     if let Err(err) = load_code() {
         warn(format!(
             "This computer's system code cannot be read, so nobody can connect: {err}"
         ));
     }
-    let time_is_up = || left().is_some_and(|left| left <= 0.0);
     let mut last_problem = String::new();
-    // Whether the device has worked before, perhaps in the program that this replaces.
-    let mut worked = restart::is_again();
-    loop {
-        let result = send_once(&options, &outlet, left(), &quit, &mut worked);
+    while !progress.time_is_up() {
+        let result = send_once(options, &outlet, &mut progress);
         let Err(problem) = result else {
             return Ok(());
         };
@@ -410,39 +445,42 @@ fn run() -> Result<()> {
             last_problem.clone_from(&problem);
         }
         let failed = Instant::now();
-        while failed.elapsed() < RETRY_AFTER && !quit.load(Relaxed) && !time_is_up() {
+        while failed.elapsed() < RETRY_AFTER && !progress.quit() && !progress.time_is_up() {
             std::thread::sleep(Duration::from_millis(50));
         }
-        if quit.load(Relaxed) {
+        if progress.quit() {
             return Ok(());
         }
-        if time_is_up() {
+        if progress.time_is_up() {
             return Err(problem.into());
         }
     }
+    Ok(())
 }
 
-/// Sends until the time is up, `quit` is set or the device fails.
-fn send_once(
-    options: &Options,
-    outlet: &Outlet,
-    seconds: Option<f64>,
-    quit: &AtomicBool,
-    worked: &mut bool,
-) -> Result<()> {
+/// Sends until the time is up, Ctrl+C or the device fails.
+fn send_once(options: &Options, outlet: &Outlet, progress: &mut Progress) -> Result<()> {
     let managed = matches!(outlet, Outlet::Managed(_));
-    let again = || managed && !quit.load(Relaxed);
+    let limit = if progress.tried {
+        OPENING_TIMEOUT
+    } else {
+        FIRST_TIMEOUT
+    };
+    progress.tried = true;
+    let progress = &*progress;
+    // How to end if the driver hangs, where `failed` says whether anything else did.
+    let code = |failed: bool| match () {
+        () if managed && !progress.quit() && !progress.time_is_up() => restart::AGAIN,
+        () => u32::from(failed),
+    };
     let (capture, source, channels): (_, Box<dyn Source + Send>, _) = match &options.device {
         Some(name) => {
-            // The first time, somebody is there who can see what the driver wants.
-            // Later it may be showing a message to an empty room.
-            let (capture, reader) = if managed && *worked {
-                let open = || Capture::start(name, options);
-                restart::unless_stuck(OPENING_TIMEOUT, &again, open)?
+            let open = || Capture::start(name, options);
+            let (capture, reader) = if managed {
+                restart::unless_stuck(limit, &|| code(!progress.quit()), open)?
             } else {
-                Capture::start(name, options)?
+                open()?
             };
-            *worked = true;
             let channels = capture.channels;
             say!(
                 "Sending {channels} channels from {} (Ctrl+C to stop)",
@@ -456,6 +494,11 @@ fn send_once(
             let tones = Tones::new(channels.into());
             (None, Box::new(tones), channels)
         }
+    };
+    // What was spent on trying and starting again counts, if there was anything.
+    let seconds = match outlet {
+        Outlet::Fixed(..) => options.seconds,
+        Outlet::Managed(_) => progress.left().map(|left| left.as_secs_f64()),
     };
     let config = StreamConfig {
         device_id: device_id()?,
@@ -484,7 +527,7 @@ fn send_once(
     let totals = std::thread::scope(|scope| {
         let (job, sent, quit_sending) = (&job, &stats, &stop);
         let sending = scope.spawn(move || send(source, job, &requests, sent, quit_sending));
-        let ended = || sending.is_finished() || quit.load(Relaxed);
+        let ended = || sending.is_finished() || progress.quit();
         match &capture {
             Some(capture) => capture.watch(&stats, outlet, ended),
             None => {
@@ -514,7 +557,8 @@ fn send_once(
         // Said now, because closing a driver whose device has gone can take a while.
         warn(format!("{problem}. Closing it."));
     }
-    restart::unless_stuck(CLOSING_TIMEOUT, &again, || drop(capture));
+    let failed = problem.is_some() || options.target.is_some() && totals.last_error.is_some();
+    restart::unless_stuck(CLOSING_TIMEOUT, &|| code(failed), || drop(capture));
     if let Some(problem) = problem {
         return Err(problem.into());
     }

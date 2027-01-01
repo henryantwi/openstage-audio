@@ -53,8 +53,9 @@ fn elsewhere(name: &str) -> String {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn try_out(name: &str, path: &Path, options: &[&str]) -> Result<()> {
     let output = Command::new(path)
-        .args(options)
+        // First, or else an option without its value would take this for it.
         .arg("--check-options")
+        .args(options)
         .output()
         .map_err(|err| format!("{} does not start: {err}", path.display()))?;
     if output.status.success() {

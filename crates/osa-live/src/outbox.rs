@@ -40,6 +40,14 @@ impl Outbox {
         #[cfg(not(windows))]
         return self.socket.send_to(packet, self.address).map(drop);
     }
+
+    /// Whether nothing is on the way any more.
+    pub fn is_empty(&mut self) -> bool {
+        #[cfg(windows)]
+        return self.on_the_way.is_empty();
+        #[cfg(not(windows))]
+        true
+    }
 }
 
 #[cfg(windows)]
@@ -67,8 +75,7 @@ mod windows {
 
     use super::*;
 
-    /// How long to wait at the end until Windows has let go of everything. The audio
-    /// for other receivers waits too.
+    /// How long to wait at the end until Windows has let go of everything.
     const PATIENCE: Duration = Duration::from_millis(20);
 
     /// A packet that Windows reads from and writes to while it is being sent.
@@ -181,6 +188,11 @@ mod windows {
             }
             self.free.push(slot);
             Err(io::Error::from_raw_os_error(error))
+        }
+
+        pub fn is_empty(&mut self) -> bool {
+            let _ = self.take_back();
+            self.busy.is_empty()
         }
 
         /// Stops sending, and waits a little until Windows is done with every packet.

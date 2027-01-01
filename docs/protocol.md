@@ -281,9 +281,10 @@ The computer's name follows, and then the signature, which is all zeros without 
 - An announcement can be a recording of an old one. So it is **only a hint** where to look,
   and **must not** end or change a connection. It may make a program ask sooner, but programs
   **must** limit how often, so that recordings cannot make them flood the network.
-- Leaving only counts for the run ID in it. Programs **should** remember which runs have
-  left, and ignore all their other announcements: a recording of an old run would otherwise
-  hide the program that runs now, or bring back one that is gone.
+- Leaving only counts for the run ID in it. Nobody can tell a recording of an old run from
+  the program that runs now. So a program **should** count as running until every run that
+  was heard in the last 7 seconds has left, and announcements of a run that has left
+  **should** be ignored.
 - Announcements with another key tag or a wrong signature **must not** be used for
   anything, except to tell people about them, and to answer a computer without a code that
   asks who is there.
@@ -327,7 +328,7 @@ the middle from passing packets on and pretending to be the other side.
 A recording of an old conversation is useless, because the nonces are new each time. The
 answering side **must** remember the counter of a conversation for as long as its nonce would
 be accepted. If it has no memory left for that, it **must** refuse new conversations, and not
-forget old ones.
+forget those, or any that is still in use.
 
 ### Kinds
 
@@ -364,7 +365,8 @@ The **destination** decides what it plays, saves that, and keeps asking for it. 
   computer is a copy of the other. The source keeps the first one, and answers the other with
   Duplicate.
 - A source serves at most 4 destinations. It refuses a further one if its network would be
-  more than 80% busy with a cable, or 40% with Wi-Fi.
+  more than 80% busy with a cable, or 40% with Wi-Fi. That also goes for a destination that
+  moves to another network of the source. The lease then stays as it was.
 - A source sends Grant without being asked when its session changes.
 - A destination **must** only play media packets that come from the address and port that
   the Grant came from, with the right device, stream and session ID.

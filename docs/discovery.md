@@ -254,6 +254,26 @@ one that hears it looks again at once.
 **Bluetooth headphones break up the sound.** With them as the default output, a recording of
 `osa-listen` had breaks. With the laptop's own speakers it had none.
 
+**One computer that was switched off held up all others.** Windows makes a program wait when it
+cannot get rid of large packets. Sending to an address where nobody is took up to 569 ms for one
+packet, and 3 seconds of audio took up to 10.5 seconds. Now `osa-send` hands packets over without
+waiting, for each receiver apart. The longest wait was then 1.2 ms. With eight such computers,
+given up on one after another, the one that was there never went without a packet for more than
+5 ms.
+
+**A cable has to be tried again and again.** In simulations, a cable that was plugged in later
+was only used after Wi-Fi failed. Now a receiver tries it while the audio goes on, and moves once
+it works, with less than half a second of silence. It stays where it is if the cable is too slow
+for everybody on it.
+
+**Recordings of old messages are a real danger.** Somebody without the system code could repeat
+an old announcement, which has a valid signature. In simulations and on real sockets, that hid
+running programs or ended the sound for 40 seconds. Two rounds of looking for such tricks found
+seven, which the tests now try.
+
+**Some drivers hang.** So `osa-send` runs twice: one copy does the work, and the other starts it
+again if it hangs or crashes. That was tried with pretend hangs, not with a real driver.
+
 Not tried: real computers, where the firewall, the router and broadcast messages matter.
 
 ## Development machine

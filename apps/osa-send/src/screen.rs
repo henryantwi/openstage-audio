@@ -4,7 +4,7 @@
 //! accidental click in the window can do. Whatever waits for that would stand still,
 //! such as bringing back a device that was unplugged.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -29,6 +29,33 @@ static QUEUED: LazyLock<SyncSender<Message>> = LazyLock::new(|| {
 });
 /// The newest picture. Older ones are not worth printing.
 static LIVE: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// Whether what was printed can be replaced, which files and some consoles cannot do.
+pub fn can_replace() -> bool {
+    std::io::stdout().is_terminal() && understands_codes()
+}
+
+/// Older consoles print the codes for moving around as they are, until they are told
+/// what these mean.
+#[cfg(windows)]
+fn understands_codes() -> bool {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+        SetConsoleMode,
+    };
+    let mut mode = 0;
+    // SAFETY: plain system calls, and the pointer is to a variable.
+    unsafe {
+        let console = GetStdHandle(STD_OUTPUT_HANDLE);
+        GetConsoleMode(console, &raw mut mode) != 0
+            && SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn understands_codes() -> bool {
+    true
+}
 
 fn live() -> std::sync::MutexGuard<'static, Option<Vec<String>>> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)

@@ -15,6 +15,8 @@ const LOOK_EVERY: f64 = 1.0;
 const RETRY_AFTER: f64 = 0.25;
 /// A conversation without answers for this long has to start over.
 const SILENT_AFTER: f64 = 1.5;
+/// Announcements can be recordings, so they only start a new conversation this often.
+const RESTART_GAP: f64 = 3.0;
 const MAX_STRANGERS: usize = 32;
 
 /// A program that was found, and what it said about itself.
@@ -52,6 +54,8 @@ enum Talk {
 struct Program {
     found: Found,
     talk: Talk,
+    /// When an announcement may start the next conversation.
+    next_restart: f64,
 }
 
 impl Program {
@@ -171,7 +175,7 @@ impl Controller {
         if !genuine {
             return;
         }
-        for Program { found, talk } in &mut self.programs {
+        for Program { found, talk, .. } in &mut self.programs {
             match (&mut *talk, &message) {
                 (Talk::Greeting(greeting), Message::Welcome) => {
                     if from.port() == found.port
@@ -229,25 +233,32 @@ impl Controller {
         match known {
             _ if !heard => {} // it is closing
             Some(program) => {
-                if program.found.run_id != announcement.run_id {
+                if program.found.run_id != announcement.run_id && now >= program.next_restart {
+                    program.next_restart = now + RESTART_GAP;
                     program.found.run_id = announcement.run_id;
                     program.start_over((self.random)(), now, &mut self.order);
                 }
                 program.found.name.clone_from(&announcement.name);
             }
-            None => self.programs.push(Program {
-                found: Found {
-                    device_id: id.0,
-                    port: id.1,
-                    run_id: announcement.run_id,
-                    name: announcement.name.clone(),
-                    sources: announcement.sources,
-                    sinks: announcement.sinks,
-                    records: Vec::new(),
-                    address: None,
-                },
-                talk: Talk::Greeting(Greeting::new(id.0, (self.random)(), now)),
-            }),
+            None => {
+                let mut program = Program {
+                    found: Found {
+                        device_id: id.0,
+                        port: id.1,
+                        run_id: announcement.run_id,
+                        name: announcement.name.clone(),
+                        sources: announcement.sources,
+                        sinks: announcement.sinks,
+                        records: Vec::new(),
+                        address: None,
+                    },
+                    talk: Talk::Greeting(Greeting::new(id.0, 0, now)),
+                    next_restart: now,
+                };
+                // It may have been here before, and closed in the meantime.
+                program.start_over((self.random)(), now, &mut self.order);
+                self.programs.push(program);
+            }
         }
     }
 
@@ -282,7 +293,7 @@ impl Controller {
             if silent {
                 program.start_over((self.random)(), now, &mut self.order);
             }
-            let Program { found, talk } = program;
+            let Program { found, talk, .. } = program;
             match talk {
                 Talk::Greeting(greeting) => {
                     let is_it = |peer: &&crate::peers::Peer| {

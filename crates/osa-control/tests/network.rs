@@ -250,10 +250,14 @@ impl World {
     }
 
     fn add_controller(&mut self, key: u8) {
+        self.add_controller_as(CONTROLLER_ID, key);
+    }
+
+    fn add_controller_as(&mut self, device_id: u64, key: u8) {
         let key = Some(code(key).key());
         let random = self.dice.random();
         let port = CONTROLLER_ADDRESS.port();
-        let mut controller = Controller::new(CONTROLLER_ID, port, key, random, self.now);
+        let mut controller = Controller::new(device_id, port, key, random, self.now);
         controller.set_adapters(adapter(*CONTROLLER_ADDRESS.ip(), false));
         self.controller = Some(controller);
     }
@@ -1105,6 +1109,82 @@ fn repeated_goodbyes_hide_nobody() {
     }
 }
 
+/// Each run only ends itself, however many of them somebody has recorded.
+#[test]
+fn goodbyes_of_several_runs_hide_nobody() {
+    let mut world = World::new(26, &[Stage, Daw]);
+    world.want(1, 0);
+    world.start(1);
+    let mut old = Vec::new();
+    for _ in 0..8 {
+        world.record.clear();
+        world.start(0);
+        world.run(1.5);
+        world.stop(0, false);
+        let said = announcements(&world, 0);
+        for leaving in [false, true] {
+            old.push(said.iter().find(|(l, _)| *l == leaving).unwrap().1.clone());
+        }
+    }
+    world.run(10.0);
+    world.start(0);
+    world.run(5.0);
+    let from = SocketAddrV4::new(world.programs[0].ip, 47_802);
+    for look in 0..10 {
+        // Like each start of the program osa, this knows nothing yet.
+        world.add_controller(7);
+        for n in 0..100 {
+            // Right after the source has announced itself, one of its old runs does.
+            world.record.clear();
+            world.step();
+            if !announcements(&world, 0).is_empty() {
+                let run = (n / 10 % 8) * 2;
+                for packet in &old[run..run + 2] {
+                    world.arrive(1, from, Parcel::Control(packet.clone()));
+                    world.arrive(CONTROLLER, from, Parcel::Control(packet.clone()));
+                }
+            }
+            let found = world.controller.as_ref().unwrap().found();
+            assert!(n < 50 || found.count() == 2, "{look} {n}");
+            assert!(world.plays(1), "{look} {n}");
+        }
+    }
+}
+
+/// The program osa and the DAW are on the same computer, so they share its places.
+#[test]
+fn a_recording_sent_to_a_controller_locks_nobody_out() {
+    let mut world = World::new(27, &[Stage, Daw]);
+    world.want(1, 0);
+    world.start_all();
+    world.run(5.0);
+    let old = announcements(&world, 0).pop().unwrap().1;
+    world.stop(0, true);
+    world.start(0);
+    world.run(70.0);
+    let from = SocketAddrV4::new(world.programs[0].ip, 47_802);
+    world.add_controller_as(world.programs[1].device_id, 7);
+    world.record.clear();
+    for _ in 0..400 {
+        world.arrive(CONTROLLER, from, Parcel::Control(old.clone()));
+        world.step();
+    }
+    let hellos = world.record.iter().filter(|(to, sender, packet)| {
+        let hello = matches!(Message::parse(packet), Ok((_, Message::Hello, _)));
+        (*to, *sender) == (from, CONTROLLER_ADDRESS) && hello
+    });
+    // 20 seconds, and at most one every 3 seconds. The first may be repeated.
+    assert!(hellos.count() <= 9);
+    world.controller = None;
+    for _ in 0..800 {
+        world.step();
+        assert!(world.plays(1));
+    }
+    world.stop(1, true);
+    world.start(1);
+    assert!(world.time_to_play(1) < 3.0);
+}
+
 #[test]
 fn announcements_of_crashed_runs_cause_no_flood() {
     let mut world = World::new(23, &[Stage, Daw]);
@@ -1174,11 +1254,15 @@ fn an_answer_to_something_else_is_not_taken_for_a_yes() {
     world.run(2.0);
     assert_eq!(world.controller.as_ref().unwrap().outcome(), None);
     // Then the DAW is restarted, so all conversations start again.
-    world.stop(1, true);
-    world.start(1);
-    for _ in 0..600 {
-        world.step();
-        assert_eq!(world.controller.as_ref().unwrap().outcome(), None);
+    for crash in [true, false] {
+        world.stop(1, crash);
+        world.run(0.2);
+        world.start(1);
+        for _ in 0..600 {
+            world.step();
+            let outcome = world.controller.as_ref().unwrap().outcome();
+            assert_eq!(outcome, None, "{crash}");
+        }
     }
     world.save_slowly = false;
     world.stop(1, true);

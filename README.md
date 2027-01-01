@@ -31,12 +31,13 @@ with ASIO support. You need two downloads, both unpacked:
 - `libclang.dll`, from LLVM or the
   [libclang package](https://pypi.org/project/libclang/) (tested with 18.1.1)
 
-Then run:
+Then run this in PowerShell. If it says that running scripts is disabled, put
+`powershell -ExecutionPolicy Bypass -File` in front of this and the other scripts here.
 
     ./scripts/build-asio.ps1 -LibClang <folder> -AsioSdk <folder> -Release
     ./target/asio/release/osa-devices.exe
 
-The script also puts `osa-capture` and `osa-send` in that folder. Use those with a WING.
+The script also puts `osa-capture`, `osa-send` and `osa` in that folder. Use those with a WING.
 The ones that `cargo run` builds have no ASIO support, so they may only see a few of its
 channels.
 
@@ -102,9 +103,15 @@ Build the tool, and the program that plays the mix on the streaming computer:
 
     cargo build --release -p osa -p osa-listen
 
+They are in `target/release`. To use `osa` by its name alone, as below, run this first in each
+PowerShell window:
+
+    $env:Path += ";$PWD\target\release"
+
+On the computer with the console, use `target\asio\release` in that line instead.
+
 **1. Let them through the firewall.** On every computer that does not have the driver, run
-this from PowerShell as administrator. `-Remove` undoes it. If PowerShell says that running
-scripts is disabled, put `powershell -ExecutionPolicy Bypass -File` in front of it.
+this from PowerShell as administrator. `-Remove` undoes it.
 
     ./scripts/allow-network.ps1
 
@@ -118,7 +125,8 @@ ask for audio or try to change anything.
 
     ./target/asio/release/osa-send.exe --device wing --host asio
 
-Open the DAW on the second computer, and `osa-listen` on the streaming computer.
+Open the DAW on the second computer. On the streaming computer, open
+`target/release/osa-listen.exe`.
 
 **4. Connect them**, from any of the computers. It lists what there is and asks what to play
 where:
@@ -142,12 +150,13 @@ More that it can do:
 | `osa name Stage` | Changes what the others call this computer |
 | `osa lock` | Stops other computers from changing this one's connections, for example during a show. `osa unlock` allows it again |
 | `osa check` | Looks for problems with the network and the firewall |
-| `osa autostart osa-send --device wing --host asio` | Starts a program when you sign in to Windows. It starts the one in the same folder, so on the computer with the console, use `target/asio/release/osa.exe` for this |
+| `osa autostart osa-send --device wing --host asio` | Starts a program when you sign in to Windows. It starts the one in the same folder as `osa` |
 | `osa pair --new` | Replaces the system code, for example when someone should no longer have it |
 
 **About security.** The code proves who gives instructions, and who may receive audio. It does
 not hide the audio, which is not encrypted, so only use a network you trust. A computer that
-was never paired accepts instructions from anyone.
+was never paired takes no instructions, but its DAW inputs and `osa-listen` play audio from
+anyone on the network who sends it some. So pair every computer.
 
 If the computers cannot find each other, run `osa check` on both. Some networks, such as guest
 Wi-Fi, keep computers apart. If they can reach each other but not find each other, give

@@ -10,6 +10,7 @@ use std::net::SocketAddrV4;
 use osa_protocol::{Envelope, Message};
 
 use crate::code::{Key, hmac};
+use crate::source::LEASE_SECONDS;
 
 /// Time between rounds of Hellos, which then stays at the last one.
 const ROUNDS: [f64; 2] = [0.25, 0.5];
@@ -273,12 +274,14 @@ impl Answerer {
         Some(id)
     }
 
-    /// Makes room for a conversation. None if all the others are so new that somebody
-    /// could start them again with a recording.
+    /// Makes room for a conversation. None if all the others are in use, or so new that
+    /// somebody could start them again with a recording.
     fn forget_one(&mut self, may_go: impl Fn(&Link) -> bool, now: f64) -> Option<()> {
         let links = self.links.iter().enumerate();
+        let expired = |link: &Link| now - link.began > 2.0 * COOKIE_SECONDS;
+        let quiet = |link: &Link| now - link.heard > LEASE_SECONDS;
         let quietest = links
-            .filter(|(_, link)| may_go(link) && now - link.began > 2.0 * COOKIE_SECONDS)
+            .filter(|(_, link)| may_go(link) && expired(link) && quiet(link))
             .min_by(|(_, a), (_, b)| a.heard.total_cmp(&b.heard))?
             .0;
         self.links.remove(quietest);

@@ -60,6 +60,11 @@ fn traffic(config: &SourceConfig) -> u64 {
     packets * 118 * 8 + channels * u64::from(config.sample_rate) * 24
 }
 
+/// The adapter that the audio leaves by. The system lists those first that it prefers.
+fn way_to(address: SocketAddrV4, adapters: &[Adapter]) -> Option<&Adapter> {
+    adapters.iter().find(|a| a.reaches(*address.ip()))
+}
+
 impl Source {
     pub fn new(config: SourceConfig) -> Self {
         Self {
@@ -69,13 +74,17 @@ impl Source {
         }
     }
 
-    /// Whether the adapter on the way to `address` can carry another copy.
-    fn has_room(&self, address: SocketAddrV4, adapters: &[Adapter]) -> bool {
-        let Some(adapter) = adapters.iter().find(|a| a.reaches(*address.ip())) else {
+    /// Whether the adapter on the way to `address` can carry a copy for `who`, besides
+    /// those for the others.
+    fn has_room(&self, who: (u64, u16), address: SocketAddrV4, adapters: &[Adapter]) -> bool {
+        let Some(adapter) = way_to(address, adapters) else {
             return true;
         };
-        let others = self.leases.iter();
-        let others = others.filter(|l| adapter.reaches(*l.address.ip())).count() as u64;
+        let others = self.leases.iter().filter(|lease| {
+            (lease.device_id, lease.sink_id) != who
+                && way_to(lease.address, adapters) == Some(adapter)
+        });
+        let others = others.count() as u64;
         // Wi-Fi carries about half of what it promises.
         let percent = if adapter.wireless { 40 } else { 80 };
         others == 0 || traffic(&self.config) * (others + 1) <= adapter.speed / 100 * percent
@@ -101,12 +110,19 @@ impl Source {
         };
         // By who it is and not by where, so that a receiver whose address changes
         // takes over its own place.
-        let same = |l: &&mut Lease| (l.device_id, l.sink_id) == (link.device_id, sink_id);
+        let who = (link.device_id, sink_id);
+        let same = |l: &&mut Lease| (l.device_id, l.sink_id) == who;
+        let has_room = self.has_room(who, address, adapters);
         if let Some(old) = self.leases.iter_mut().find(same) {
             let is_it = old.run_id == run_id || old.address == address;
             if !is_it && now - old.renewed < QUIET {
                 // Two copied computers must not keep taking it from each other.
                 return Outcome::Duplicate;
+            }
+            // Two copies on a cable that carries only one would break up both. Until it
+            // is clear that the old way is gone, the audio stays there.
+            if !has_room && way_to(address, adapters) != way_to(old.address, adapters) {
+                return Outcome::TooSlow;
             }
             *old = lease;
             return Outcome::Ok;
@@ -114,7 +130,7 @@ impl Source {
         if self.leases.len() == MAX_LISTENERS {
             return Outcome::Busy;
         }
-        if !self.has_room(address, adapters) {
+        if !has_room {
             return Outcome::TooSlow;
         }
         self.leases.push(lease);
