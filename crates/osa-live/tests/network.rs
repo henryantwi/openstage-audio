@@ -2,7 +2,7 @@
 //! computer.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -290,6 +290,82 @@ fn without_a_code_anyone_is_heard_but_never_if_it_is_damaged() {
             assert!(receiver.port().stray().is_some());
         }
     }
+}
+
+/// Opens a file so that nobody else can, as some virus scanners and backups do.
+#[cfg(windows)]
+fn occupy(path: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).share_mode(0).open(path).unwrap()
+}
+
+#[test]
+#[cfg(windows)]
+fn files_that_cannot_be_read_for_a_moment_are_read_later() {
+    let place = place();
+    save_code(&code()).unwrap();
+    want(0);
+    let _sender = Sender::start();
+    for file in ["system-code.bin", "connection-0.txt"] {
+        let occupied = occupy(&place.folder.join(file));
+        let receiver = sink(0);
+        let mut feed = listen(&receiver);
+        let before = time_until_sound(&mut feed, Duration::from_millis(1500));
+        assert_eq!(before, None, "{file}");
+        assert_eq!(receiver.status().sink.status, SinkStatus::Unreadable);
+        drop(occupied);
+        let time = time_until_sound(&mut feed, LONG).expect(file);
+        assert!(time < Duration::from_secs(3), "{file}: {time:?}");
+    }
+    // The same for a program that runs already, when its code is replaced.
+    let receiver = sink(0);
+    let mut feed = listen(&receiver);
+    time_until_sound(&mut feed, LONG).expect("no sound");
+    save_code(&SystemCode::from_bytes([4; 10])).unwrap();
+    save_code(&code()).unwrap();
+    let occupied = occupy(&place.folder.join("system-code.bin"));
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(occupied);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(time_until_sound(&mut feed, LONG).is_some());
+}
+
+/// Anyone on the network can send anything to the port that all programs share.
+#[test]
+fn a_flood_does_not_keep_programs_from_finding_each_other() {
+    let _place = place();
+    save_code(&code()).unwrap();
+    want(0);
+    let receiver = sink(0);
+    let mut feed = listen(&receiver);
+    let (quit, sent) = (AtomicBool::new(false), AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_broadcast(true).unwrap();
+            let to = ("127.255.255.255", discovery_port());
+            let started = Instant::now();
+            for n in 1_u64.. {
+                if quit.load(Relaxed) {
+                    return;
+                }
+                socket.send_to(&[0x4F; 200], to).unwrap();
+                sent.store(n, Relaxed);
+                // 20,000 each second.
+                if n.is_multiple_of(40) {
+                    let due = Duration::from_micros(n * 50);
+                    std::thread::sleep(due.saturating_sub(started.elapsed()));
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        let _sender = Sender::start();
+        let time = time_until_sound(&mut feed, LONG);
+        quit.store(true, Relaxed);
+        println!("sound after {time:?}, {} junk packets", sent.load(Relaxed));
+        assert!(time.expect("no sound") < Duration::from_secs(2));
+    });
 }
 
 #[test]

@@ -157,12 +157,17 @@ impl Node {
         }
     }
 
-    /// Sets what was saved to disk: None if that cannot be read.
-    pub fn set_connection(&mut self, connection: Option<Connection>) {
+    /// Sets what was saved to disk: None if that cannot be read. Returns whether it is
+    /// known now.
+    pub fn set_connection(&mut self, connection: Option<Connection>) -> bool {
+        if self.pending.is_some() {
+            return false; // somebody is replacing it
+        }
         self.unreadable = connection.is_none();
         if let Some(sink) = &mut self.sink {
             sink.connection = connection.unwrap_or_default();
         }
+        !self.unreadable
     }
 
     /// The source's device started giving audio, or stopped if `session_id` is 0.
@@ -285,13 +290,15 @@ impl Node {
         if announcement.asking {
             self.announce_soon(now);
         }
+        let (device_id, port) = (announcement.device_id, announcement.address.port());
         let Some((peer, new)) = self.peers.hear(announcement, now) else {
-            if let Some(sink) = &mut self.sink {
-                sink.heard_goodbye(announcement.device_id, announcement.address.port());
+            if announcement.leaving
+                && let Some(sink) = &mut self.sink
+            {
+                sink.heard_goodbye(device_id, port, announcement.run_id, now);
             }
             return;
         };
-        let (device_id, port, run_id) = (peer.device_id, peer.port, peer.run_id);
         if now - peer.knocked >= KNOCK_EVERY {
             peer.knocked = now;
             // So that our firewall lets its first packet in.
@@ -304,7 +311,7 @@ impl Node {
             }
         }
         if new && let Some(sink) = &mut self.sink {
-            sink.heard_news(device_id, port, run_id, now);
+            sink.heard_news(device_id, port, now);
         }
     }
 

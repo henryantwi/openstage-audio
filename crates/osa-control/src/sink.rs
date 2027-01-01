@@ -19,6 +19,16 @@ const ASKS: [f64; 7] = [0.1, 0.2, 0.4, 0.5, 0.5, 0.5, 0.5];
 const REFUSED_PAUSE: f64 = 3.0;
 /// Least time between requests because unknown audio arrives.
 const URGENT_GAP: f64 = 0.2;
+/// The first renewal comes this soon. An older one may have overtaken the request
+/// on another path, and have sent the audio back there.
+const SETTLE: f64 = 0.2;
+/// Announcements can make it look again this often. Anyone can repeat old ones.
+const SUSPECT_GAP: f64 = 3.0;
+/// A better address has to be known for this long before it is tried.
+const BETTER_FOR: f64 = 3.0;
+/// Least time between attempts to get to a better address, and how long one takes.
+const IMPROVE_EVERY: f64 = 30.0;
+const IMPROVE_FOR: f64 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SinkConfig {
@@ -65,7 +75,14 @@ struct Active {
     last_grant: f64,
     last_lease: f64,
     next_lease: f64,
-    stale: bool,
+    /// When to look for the source again, unless it answers before that.
+    stale_at: f64,
+}
+
+impl Active {
+    fn is_healthy(&self, now: f64) -> bool {
+        now < self.stale_at && now - self.last_grant < STALE_AFTER
+    }
 }
 
 enum Step {
@@ -76,6 +93,9 @@ enum Step {
 struct Attempt {
     stream: StreamRef,
     step: Step,
+    /// If the audio plays already, and this only looks for a better way to get it:
+    /// when to give up.
+    improving_until: Option<f64>,
 }
 
 pub(crate) struct Sink {
@@ -84,6 +104,9 @@ pub(crate) struct Sink {
     active: Option<Active>,
     attempt: Option<Attempt>,
     refused: Option<(Outcome, f64)>,
+    next_suspicion: f64,
+    better_since: Option<f64>,
+    next_improvement: f64,
 }
 
 /// What a sink needs from the rest of the program.
@@ -119,6 +142,9 @@ impl Sink {
             active: None,
             attempt: None,
             refused: None,
+            next_suspicion: f64::NEG_INFINITY,
+            better_since: None,
+            next_improvement: f64::NEG_INFINITY,
         }
     }
 
@@ -165,21 +191,32 @@ impl Sink {
     /// This computer's addresses changed, so the source cannot answer any more.
     pub fn moved(&mut self) {
         if let Some(active) = &mut self.active {
-            active.stale = true;
+            active.stale_at = f64::NEG_INFINITY;
         }
         self.attempt = None;
     }
 
-    /// A program announced something new.
-    pub fn heard_news(&mut self, device_id: u64, port: u16, run_id: u32, now: f64) {
-        if let Some(active) = &mut self.active
-            && active.stream.device_id == device_id
-            && active.call.address.port() == port
-            && active.run_id != run_id
-        {
-            active.stale = true; // it was restarted
+    /// The source may be gone or somewhere else, so look for it. Whatever still
+    /// arrives goes on playing.
+    fn suspect(&mut self, now: f64) {
+        if let Some(active) = &mut self.active {
+            let soon = now.max(self.next_suspicion);
+            active.stale_at = active.stale_at.min(soon);
         }
-        if let Some(Attempt { stream, step }) = &mut self.attempt
+    }
+
+    fn is_connected_to(&self, device_id: u64, port: u16) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            (active.stream.device_id, active.call.address.port()) == (device_id, port)
+        })
+    }
+
+    /// A program was restarted, or has an address that was not known before.
+    pub fn heard_news(&mut self, device_id: u64, port: u16, now: f64) {
+        if self.is_connected_to(device_id, port) {
+            self.suspect(now);
+        }
+        if let Some(Attempt { stream, step, .. }) = &mut self.attempt
             && stream.device_id == device_id
             && let Step::Greeting(greeting) = step
         {
@@ -187,14 +224,12 @@ impl Sink {
         }
     }
 
-    /// A program said goodbye. It may come back at another address, so look for it
-    /// right away. Until then, whatever still arrives goes on playing.
-    pub fn heard_goodbye(&mut self, device_id: u64, port: u16) {
-        if let Some(active) = &mut self.active
-            && active.stream.device_id == device_id
-            && active.call.address.port() == port
-        {
-            active.stale = true;
+    /// A program said goodbye. It may come back at another address.
+    pub fn heard_goodbye(&mut self, device_id: u64, port: u16, run_id: u32, now: f64) {
+        // Anyone can repeat the goodbye of an earlier run.
+        let is_this_run = |active: &Active| active.run_id == run_id;
+        if self.is_connected_to(device_id, port) && self.active.as_ref().is_some_and(is_this_run) {
+            self.suspect(now);
         }
     }
 
@@ -226,18 +261,47 @@ impl Sink {
             self.attempt = None;
             return;
         };
-        let healthy = self.active.as_ref().is_some_and(|active| {
-            active.stream == wanted && !active.stale && now - active.last_grant < STALE_AFTER
-        });
-        if healthy || self.refused.is_some_and(|(_, until)| now < until) {
+        if self.refused.is_some_and(|(_, until)| now < until) {
             self.attempt = None;
             return;
         }
-        if self.attempt.as_ref().is_none_or(|a| a.stream != wanted) {
+        let mut addresses = context.peers.addresses_of(wanted, context.adapters);
+        let healthy = self.active.as_ref();
+        let healthy = healthy.filter(|active| active.stream == wanted && active.is_healthy(now));
+        let improving_until = match healthy.map(|active| *active.call.address.ip()) {
+            // The audio plays, so only look at addresses on a better path.
+            Some(current) => {
+                let rank = |ip| Adapter::rank(context.adapters, ip);
+                addresses.retain(|address| rank(*address.ip()) < rank(current));
+                let Some(until) = self.improve(!addresses.is_empty(), now) else {
+                    self.attempt = None;
+                    return;
+                };
+                Some(until)
+            }
+            None => {
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| now >= active.stale_at)
+                {
+                    self.next_suspicion = now + SUSPECT_GAP;
+                }
+                let saved = self.connection.wanted.as_ref().and_then(|w| w.address);
+                addresses.extend(saved.filter(|saved| !addresses.contains(saved)));
+                None
+            }
+        };
+        let fits = |attempt: &Attempt| {
+            attempt.stream == wanted
+                && attempt.improving_until.is_some() == improving_until.is_some()
+        };
+        if !self.attempt.as_ref().is_some_and(fits) {
             let nonce = (context.random)();
             self.attempt = Some(Attempt {
                 stream: wanted,
                 step: Step::Greeting(Greeting::new(wanted.device_id, nonce, now)),
+                improving_until,
             });
         }
         let lease = self.lease(wanted, context.run_id);
@@ -246,9 +310,6 @@ impl Sink {
         };
         match step {
             Step::Greeting(greeting) => {
-                let mut addresses = context.peers.addresses_of(wanted, context.adapters);
-                let saved = self.connection.wanted.as_ref().and_then(|w| w.address);
-                addresses.extend(saved.filter(|saved| !addresses.contains(saved)));
                 let hello = greeting.poll(now, &addresses, context.key, context.me);
                 if let Some((to, packet)) = hello {
                     context.out.push(Action::Send { to, packet });
@@ -264,6 +325,25 @@ impl Sink {
             },
             Step::Asking { .. } => {}
         }
+    }
+
+    /// Whether to look for a better way to get audio that plays already. Returns
+    /// when to give up.
+    fn improve(&mut self, better_is_known: bool, now: f64) -> Option<f64> {
+        if !better_is_known {
+            self.better_since = None;
+            return None;
+        }
+        let attempt = self.attempt.as_ref();
+        if let Some(until) = attempt.and_then(|attempt| attempt.improving_until) {
+            return (now < until).then_some(until);
+        }
+        let since = *self.better_since.get_or_insert(now);
+        if now - since < BETTER_FOR || now < self.next_improvement {
+            return None;
+        }
+        self.next_improvement = now + IMPROVE_EVERY;
+        Some(now + IMPROVE_FOR)
     }
 
     /// Takes a Welcome. Returns whether it was for this sink.
@@ -315,7 +395,7 @@ impl Sink {
                 return false;
             }
             active.last_grant = now;
-            active.stale = false;
+            active.stale_at = f64::INFINITY;
             self.refused = None;
             self.update(grant, context);
             return false;
@@ -323,6 +403,7 @@ impl Sink {
         let Some(Attempt {
             stream,
             step: Step::Asking { call, .. },
+            ..
         }) = &mut self.attempt
         else {
             return false;
@@ -348,8 +429,8 @@ impl Sink {
             run_id: grant.run_id,
             last_grant: now,
             last_lease: now,
-            next_lease: now + context.jitter(RENEW_EVERY),
-            stale: false,
+            next_lease: now + SETTLE,
+            stale_at: f64::INFINITY,
         });
         self.update(grant, context);
         let wanted = self.connection.wanted.as_mut();

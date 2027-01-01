@@ -91,6 +91,8 @@ struct World {
     /// Everything that was ever sent: to, from and the packet.
     record: Vec<(SocketAddrV4, SocketAddrV4, Vec<u8>)>,
     controller: Option<Controller>,
+    /// Saving takes longer than anyone waits.
+    save_slowly: bool,
     /// How much audio went to each address.
     media_to: HashMap<SocketAddrV4, u64>,
 }
@@ -120,6 +122,7 @@ impl World {
             loss: 0.0,
             record: Vec::new(),
             controller: None,
+            save_slowly: false,
             media_to: HashMap::new(),
         };
         for (n, &role) in roles.iter().enumerate() {
@@ -295,6 +298,7 @@ impl World {
                 }
                 Action::Gate(gate) => self.programs[from].gate = gate,
                 Action::Targets(targets) => self.programs[from].targets = targets,
+                Action::Save(_) if self.save_slowly => {}
                 Action::Save(connection) => {
                     let revision = connection.revision;
                     self.programs[from].saved = connection;
@@ -1048,6 +1052,139 @@ fn floods_of_forged_packets_leave_connections_alone() {
     world.stop(1, true);
     world.start(1);
     assert!(world.time_to_play(1) < 1.0);
+}
+
+/// The announcements that a program has broadcast, and whether each says goodbye.
+fn announcements(world: &World, index: usize) -> Vec<(bool, Vec<u8>)> {
+    let id = world.programs[index].device_id;
+    let packets = world.record.iter().map(|(_, _, packet)| packet);
+    let parsed = packets.filter_map(|packet| {
+        let (announcement, _) = Announcement::parse(packet).ok()?;
+        (announcement.device_id == id).then(|| (announcement.leaving, packet.clone()))
+    });
+    parsed.collect()
+}
+
+#[test]
+fn repeated_goodbyes_hide_nobody() {
+    for everything in [false, true] {
+        let mut world = World::new(22, &[Stage, Daw]);
+        world.start_all();
+        world.run(5.0);
+        world.stop(0, false);
+        // What one earlier run has said, and then the source comes back.
+        let mut old = announcements(&world, 0);
+        assert!(old.iter().any(|(leaving, _)| *leaving));
+        old.retain(|(leaving, _)| *leaving || everything);
+        world.run(10.0);
+        world.start(0);
+        world.want(1, 0);
+        world.stop(1, true);
+        world.start(1);
+        world.add_controller(7);
+        let from = SocketAddrV4::new(world.programs[0].ip, 47_802);
+        let (mut heard, mut requests) = (0, 0);
+        for n in 0..1200 {
+            for (_, packet) in &old {
+                world.arrive(1, from, Parcel::Control(packet.clone()));
+                world.arrive(CONTROLLER, from, Parcel::Control(packet.clone()));
+            }
+            world.record.clear();
+            world.step();
+            let to_source = world.record.iter().filter(|(to, _, _)| *to == from);
+            requests += to_source.count();
+            if n >= 40 {
+                assert!(world.plays(1), "{everything} {n}");
+                let found = world.controller.as_ref().unwrap().found();
+                heard += usize::from(found.count() == 2);
+            }
+        }
+        assert_eq!(heard, 1160, "{everything}");
+        // In 60 seconds, two programs ask for something about once a second each.
+        assert!(requests < 200, "{everything}: {requests}");
+    }
+}
+
+#[test]
+fn announcements_of_crashed_runs_cause_no_flood() {
+    let mut world = World::new(23, &[Stage, Daw]);
+    world.want(1, 0);
+    world.start_all();
+    world.run(5.0);
+    let old = announcements(&world, 0).pop().unwrap().1;
+    world.stop(0, true);
+    world.start(0);
+    world.run(10.0);
+    let from = SocketAddrV4::new(world.programs[0].ip, 47_802);
+    world.record.clear();
+    for _ in 0..1200 {
+        world.arrive(1, from, Parcel::Control(old.clone()));
+        world.step();
+        assert!(world.plays(1));
+    }
+    let hellos = world.record.iter().filter(|(to, _, packet)| {
+        *to == from && matches!(Message::parse(packet), Ok((_, Message::Hello, _)))
+    });
+    // At most one new conversation every 3 seconds.
+    assert!(hellos.count() <= 21);
+}
+
+/// A computer may start many conversations. That must not make the source forget
+/// one so soon that a recording of it works again.
+#[test]
+fn recorded_requests_do_not_work_after_many_conversations() {
+    let mut world = World::new(24, &[Stage, Daw]);
+    world.want(1, 0);
+    world.start_all();
+    world.run(3.0);
+    let source = SocketAddrV4::new(world.programs[0].ip, 47_802);
+    let old_address = SocketAddrV4::new(world.programs[1].ip, 47_800);
+    let is_lease =
+        |packet: &[u8]| matches!(Message::parse(packet), Ok((_, Message::Lease { .. }, _)));
+    let record = world.record.iter().rev();
+    let mut leases = record.filter(|(to, _, packet)| *to == source && is_lease(packet));
+    let lease = leases.next().unwrap().2.clone();
+    world.move_to(1, Ipv4Addr::new(10, 0, 0, 77));
+    world.run(3.0);
+    for n in 0..100 {
+        // A new connection each time.
+        world.move_to(1, Ipv4Addr::new(10, 0, 0, 100 + n));
+        world.run(0.2);
+        world.arrive(0, old_address, Parcel::Control(lease.clone()));
+        let targets = &world.programs[0].targets;
+        assert!(
+            targets.iter().all(|target| target.address != old_address),
+            "{n}"
+        );
+    }
+    // Too many at once are refused, but not for long.
+    world.run(70.0);
+    assert!(world.plays(1));
+}
+
+#[test]
+fn an_answer_to_something_else_is_not_taken_for_a_yes() {
+    let mut world = World::new(25, &[Stage, Daw]);
+    world.start_all();
+    world.add_controller(7);
+    world.run(5.0);
+    // The instruction gets through, but it cannot be saved for now.
+    world.save_slowly = true;
+    world.give(1, Some(0), 0);
+    world.run(2.0);
+    assert_eq!(world.controller.as_ref().unwrap().outcome(), None);
+    // Then the DAW is restarted, so all conversations start again.
+    world.stop(1, true);
+    world.start(1);
+    for _ in 0..600 {
+        world.step();
+        assert_eq!(world.controller.as_ref().unwrap().outcome(), None);
+    }
+    world.save_slowly = false;
+    world.stop(1, true);
+    world.start(1);
+    assert_eq!(world.outcome(), Outcome::Ok);
+    assert!(world.programs[1].saved.wanted.is_some());
 }
 
 #[test]

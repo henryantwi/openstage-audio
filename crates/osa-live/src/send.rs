@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use osa_transport::{ResendQueue, StreamConfig, StreamSender, prioritise_thread};
 
 use crate::Piece;
+use crate::outbox::Outbox;
 use crate::port::{Port, lock};
 
 /// A pause of the sending thread that is worth telling the user about.
@@ -60,6 +61,7 @@ struct Listener {
     address: SocketAddr,
     until: Option<Instant>,
     asked: ResendQueue,
+    outbox: Outbox,
 }
 
 /// Where the audio to send comes from.
@@ -150,8 +152,8 @@ pub fn send(
     let mut totals = Totals::default();
     let (mut listeners, mut version) = (Vec::<Listener>::new(), None);
     let (mut bytes, mut last_error) = (0, None);
-    let mut send = |packet: &[u8], address| match job.socket.send_to(packet, address) {
-        Ok(_) => bytes += packet.len() as u64,
+    let mut send = |packet: &[u8], outbox: &mut Outbox| match outbox.send(packet) {
+        Ok(()) => bytes += packet.len() as u64,
         Err(err) => {
             stats.failed.fetch_add(1, Relaxed);
             last_error = Some(err);
@@ -181,7 +183,7 @@ pub fn send(
         let newest = job.targets.version.load(Acquire);
         if version != Some(newest) {
             version = Some(newest);
-            update(&mut listeners, job.targets.list());
+            update(&mut listeners, job.targets.list(), &job.socket);
         }
         // This thread checks the time itself, so that audio stops even if whatever
         // keeps the list has failed.
@@ -199,8 +201,8 @@ pub fn send(
                         if !listeners.is_empty() {
                             stats.packets.fetch_add(1, Relaxed);
                         }
-                        for listener in &listeners {
-                            send(packet, listener.address);
+                        for listener in &mut listeners {
+                            send(packet, &mut listener.outbox);
                         }
                     };
                     stream
@@ -236,8 +238,8 @@ pub fn send(
             if started.elapsed() > due - started + RESEND_LAG {
                 break;
             }
-            let address = listener.address;
-            let resent = stream.resend(&mut listener.asked, |packet| send(packet, address));
+            let Listener { asked, outbox, .. } = listener;
+            let resent = stream.resend(asked, |packet| send(packet, outbox));
             stats.resent.fetch_add(resent as u64, Relaxed);
         }
     }
@@ -250,16 +252,22 @@ pub fn send(
 }
 
 /// Takes over a new list, without forgetting what those who stay have asked for.
-fn update(listeners: &mut Vec<Listener>, list: Vec<(SocketAddr, Option<Instant>)>) {
+fn update(
+    listeners: &mut Vec<Listener>,
+    list: Vec<(SocketAddr, Option<Instant>)>,
+    socket: &Arc<UdpSocket>,
+) {
     let mut old = std::mem::take(listeners);
     for (address, until) in list {
         let known = old.iter().position(|listener| listener.address == address);
-        let asked = known.map(|index| old.swap_remove(index).asked);
-        listeners.push(Listener {
+        let listener = known.map(|index| old.swap_remove(index));
+        let listener = listener.unwrap_or_else(|| Listener {
             address,
             until,
-            asked: asked.unwrap_or_default(),
+            asked: ResendQueue::default(),
+            outbox: Outbox::new(socket, address),
         });
+        listeners.push(Listener { until, ..listener });
     }
 }
 

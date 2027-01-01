@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use osa_control::{
-    Action, Connection, Gate, Node, NodeConfig, NodeStatus, SinkConfig, SourceConfig,
+    Action, Connection, Gate, KeyState, Node, NodeConfig, NodeStatus, SinkConfig, SourceConfig,
 };
 use osa_protocol::MAX_PACKET_LEN;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -27,6 +27,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 const REOPEN_EVERY: f64 = 5.0;
 /// The most announcements to read in a row, so that a flood cannot hold up the rest.
 const MAX_ANNOUNCEMENTS: usize = 32;
+/// Room for a flood until the next look.
+const DISCOVERY_BUFFER: usize = 1 << 20;
 
 /// A place that audio can go to.
 #[derive(Clone, Copy, Debug)]
@@ -79,23 +81,28 @@ pub(crate) fn open_discovery() -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
     socket.set_broadcast(true)?;
+    socket.set_recv_buffer_size(DISCOVERY_BUFFER)?;
     let address = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, discovery_port());
     socket.bind(&SocketAddr::from(address).into())?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
 }
 
-/// Passes on what has arrived on the discovery port.
-pub(crate) fn read_discovery(socket: &UdpSocket, mut take: impl FnMut(&[u8], SocketAddrV4)) {
+/// Passes on what has arrived on the discovery port. Returns whether there may be more.
+pub(crate) fn read_discovery(
+    socket: &UdpSocket,
+    mut take: impl FnMut(&[u8], SocketAddrV4),
+) -> bool {
     let mut bytes = [0; MAX_PACKET_LEN];
     for _ in 0..MAX_ANNOUNCEMENTS {
         match socket.recv_from(&mut bytes) {
             Ok((length, SocketAddr::V4(from))) => take(&bytes[..length], from),
-            Err(err) if err.kind() == ErrorKind::WouldBlock => return,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return false,
             // Such as a packet that is too long. There may be more behind it.
             Ok(_) | Err(_) => {}
         }
     }
+    true
 }
 
 impl Wires {
@@ -144,17 +151,22 @@ impl Core {
     fn talk(&self) {
         let port = &self.wires.port;
         let mut reopen = f64::NEG_INFINITY;
+        let mut wait = TICK;
         while !self.quit.load(Acquire) {
             if lock(&self.wires.discovery).is_none() && self.now() > reopen {
                 reopen = self.now() + REOPEN_EVERY;
                 *lock(&self.wires.discovery) = open_discovery().ok();
             }
-            if let Some(Letter { from, bytes }) = port.mailbox.take(TICK) {
+            if let Some(Letter { from, bytes }) = port.mailbox.take(wait) {
                 self.with_node(|node, now, out| node.receive(&bytes, from, now, out));
             }
             let mut heard = Vec::new();
-            if let Some(discovery) = &*lock(&self.wires.discovery) {
-                read_discovery(discovery, |bytes, from| heard.push((bytes.to_vec(), from)));
+            wait = TICK;
+            if let Some(discovery) = &*lock(&self.wires.discovery)
+                && read_discovery(discovery, |bytes, from| heard.push((bytes.to_vec(), from)))
+            {
+                // During a flood, real announcements would get lost while this waits.
+                wait = Duration::ZERO;
             }
             self.with_node(|node, now, out| {
                 for (bytes, from) in heard {
@@ -173,12 +185,12 @@ impl Core {
     /// Reads and writes files and looks at the network adapters. Any of that can take
     /// long, and must not hold up the thread that keeps connections alive.
     fn keep_files(&self, jobs: &mpsc::Receiver<Connection>) {
-        if let Some(sink_id) = self.sink_id {
-            let connection = store::load_connection(sink_id).ok();
-            lock(&self.node).set_connection(connection);
-        }
+        // Another program, such as a virus scanner, can have a file open for a moment.
+        // So whatever cannot be read is tried again until it can.
+        let mut knows_connection = self.load_connection();
         let mut code_changed = None;
         loop {
+            knows_connection = knows_connection || self.load_connection();
             if let Ok(computer) = Computer::load() {
                 lock(&self.node).set_computer(computer.name, computer.locked);
             }
@@ -187,22 +199,35 @@ impl Core {
             // Only when the file changes, since unsealing it takes a while.
             let changed = code_time();
             if code_changed != Some(changed) {
-                code_changed = Some(changed);
                 let key = store::key_state();
+                code_changed = (!matches!(key, KeyState::Unreadable)).then_some(changed);
                 self.with_node(|node, _, out| node.set_key(key, out));
             }
             match jobs.recv_timeout(LOOK_EVERY) {
-                Ok(connection) => self.save(&connection),
+                Ok(connection) => knows_connection |= self.save(&connection),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }
 
-    fn save(&self, connection: &Connection) {
-        let Some(sink_id) = self.sink_id else { return };
+    /// Returns whether the program knows now what it should play.
+    fn load_connection(&self) -> bool {
+        let Some(sink_id) = self.sink_id else {
+            return true;
+        };
+        let connection = store::load_connection(sink_id).ok();
+        lock(&self.node).set_connection(connection)
+    }
+
+    /// Returns whether that worked.
+    fn save(&self, connection: &Connection) -> bool {
+        let Some(sink_id) = self.sink_id else {
+            return false;
+        };
         let saved = store::save_connection(sink_id, connection).is_ok();
         self.with_node(|node, now, out| node.saved(connection.revision, saved, now, out));
+        saved
     }
 }
 

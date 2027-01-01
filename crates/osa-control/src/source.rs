@@ -14,6 +14,8 @@ pub const MAX_LISTENERS: usize = 4;
 /// Receivers ask again every 2 seconds. One that has been quiet for longer than this
 /// may have been restarted somewhere else.
 const QUIET: f64 = 5.0;
+/// What a mixing console has.
+const USUAL_CHANNELS: u64 = 48;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceConfig {
@@ -50,8 +52,12 @@ pub(crate) struct Source {
 /// The network traffic of one copy of a stream, in bits per second.
 fn traffic(config: &SourceConfig) -> u64 {
     // Each packet holds 1 ms of up to 8 channels, and needs 118 bytes besides.
-    let packets = u64::from(config.channels).div_ceil(8) * 1000;
-    packets * 118 * 8 + u64::from(config.channels) * u64::from(config.sample_rate) * 24
+    let channels = match config.channels {
+        0 => USUAL_CHANNELS, // the device is not open yet
+        channels => u64::from(channels),
+    };
+    let packets = channels.div_ceil(8) * 1000;
+    packets * 118 * 8 + channels * u64::from(config.sample_rate) * 24
 }
 
 impl Source {

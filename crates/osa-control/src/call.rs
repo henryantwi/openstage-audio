@@ -20,8 +20,10 @@ const COOKIE_SECONDS: f64 = 30.0;
 /// An ended conversation is remembered for longer than any of its cookies is good,
 /// so that a recording of it cannot start it again.
 const FORGET_AFTER: f64 = 90.0;
-/// Only those who have the system code can use these up.
-const MAX_LINKS: usize = 32;
+/// How many conversations to remember for each computer, and for all. Only those who
+/// have the system code can use these up.
+const MAX_LINKS_EACH: usize = 64;
+const MAX_LINKS: usize = 512;
 
 pub(crate) fn seal(key: &Key, envelope: &Envelope, message: &Message) -> Option<Vec<u8>> {
     message.encode(envelope, |content| key.sign(content))
@@ -164,6 +166,7 @@ struct Link {
     address: SocketAddrV4,
     sent: u32,
     seen: u32,
+    began: f64,
     heard: f64,
 }
 
@@ -253,21 +256,33 @@ impl Answerer {
         if !genuine || envelope.counter == 0 {
             return None;
         }
-        if self.links.len() == MAX_LINKS {
-            let oldest = (0..MAX_LINKS).min_by(|&a, &b| {
-                let heard = |i: usize| self.links[i].heard;
-                heard(a).total_cmp(&heard(b))
-            });
-            self.links.remove(oldest?);
+        let theirs = |link: &Link| link.id.device_id == id.device_id;
+        if self.links.iter().filter(|link| theirs(link)).count() >= MAX_LINKS_EACH {
+            self.forget_one(theirs, now)?;
+        } else if self.links.len() >= MAX_LINKS {
+            self.forget_one(|_| true, now)?;
         }
         self.links.push(Link {
             id,
             address: from,
             sent: 0,
             seen: envelope.counter,
+            began: now,
             heard: now,
         });
         Some(id)
+    }
+
+    /// Makes room for a conversation. None if all the others are so new that somebody
+    /// could start them again with a recording.
+    fn forget_one(&mut self, may_go: impl Fn(&Link) -> bool, now: f64) -> Option<()> {
+        let links = self.links.iter().enumerate();
+        let quietest = links
+            .filter(|(_, link)| may_go(link) && now - link.began > 2.0 * COOKIE_SECONDS)
+            .min_by(|(_, a), (_, b)| a.heard.total_cmp(&b.heard))?
+            .0;
+        self.links.remove(quietest);
+        Some(())
     }
 
     /// Builds the next packet of a conversation.

@@ -7,6 +7,7 @@ mod adapters;
 mod desk;
 mod ids;
 mod network;
+mod outbox;
 mod paced;
 mod port;
 mod queue;

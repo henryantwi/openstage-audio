@@ -1,5 +1,6 @@
 //! The other programs that were heard of lately.
 
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use osa_protocol::{Announcement, StreamRef};
@@ -7,7 +8,9 @@ use osa_protocol::{Announcement, StreamRef};
 /// Programs announce themselves every 2 seconds, and some of that gets lost.
 pub(crate) const GONE_AFTER: f64 = 7.0;
 const MAX_PEERS: usize = 64;
-const MAX_ADDRESSES: usize = 4;
+const MAX_ADDRESSES: usize = 8;
+/// How many goodbyes to remember.
+const MAX_GONE: usize = 64;
 
 /// A network connection of this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,30 +82,48 @@ impl Peer {
 }
 
 #[derive(Default)]
-pub(crate) struct Peers(Vec<Peer>);
+pub(crate) struct Peers {
+    list: Vec<Peer>,
+    /// Runs that said goodbye, by device, port and run ID. Whatever else comes from
+    /// them is late, or a recording.
+    gone: VecDeque<(u64, u16, u32)>,
+}
 
 impl Peers {
-    /// Takes an announcement with a valid signature. Returns the program, and
-    /// whether anything about how to reach it is new.
+    /// Takes an announcement with a valid signature. Returns the program if it runs,
+    /// and whether anything about how to reach it is new.
     pub fn hear(&mut self, announcement: &Announcement, now: f64) -> Option<(&mut Peer, bool)> {
         let is_it = |peer: &Peer| {
             peer.device_id == announcement.device_id && peer.port == announcement.address.port()
         };
+        let run_id = announcement.run_id;
+        let run = (announcement.device_id, announcement.address.port(), run_id);
         if announcement.leaving {
-            self.0.retain(|peer| !is_it(peer));
+            // Only this run. Anyone can repeat the goodbye of an earlier one.
+            self.list
+                .retain(|peer| !is_it(peer) || peer.run_id != run_id);
+            if !self.gone.contains(&run) {
+                if self.gone.len() == MAX_GONE {
+                    self.gone.pop_front();
+                }
+                self.gone.push_back(run);
+            }
             return None;
         }
-        let known = self.0.iter().position(is_it);
+        if self.gone.contains(&run) {
+            return None;
+        }
+        let known = self.list.iter().position(is_it);
         let mut new = known.is_none();
         let index = known.unwrap_or_else(|| {
-            if self.0.len() == MAX_PEERS {
+            if self.list.len() == MAX_PEERS {
                 let oldest = (0..MAX_PEERS).min_by(|&a, &b| {
-                    let heard = |i: usize| self.0[i].heard;
+                    let heard = |i: usize| self.list[i].heard;
                     heard(a).total_cmp(&heard(b))
                 });
-                self.0.remove(oldest.unwrap_or(0));
+                self.list.remove(oldest.unwrap_or(0));
             }
-            self.0.push(Peer {
+            self.list.push(Peer {
                 device_id: announcement.device_id,
                 port: announcement.address.port(),
                 run_id: announcement.run_id,
@@ -113,9 +134,9 @@ impl Peers {
                 knocked: f64::NEG_INFINITY,
                 addresses: Vec::new(),
             });
-            self.0.len() - 1
+            self.list.len() - 1
         });
-        let peer = &mut self.0[index];
+        let peer = &mut self.list[index];
         new |= peer.run_id != announcement.run_id || peer.sources != announcement.sources;
         peer.run_id = announcement.run_id;
         peer.sources = announcement.sources;
@@ -130,7 +151,10 @@ impl Peers {
             None => {
                 new = true;
                 if peer.addresses.len() == MAX_ADDRESSES {
-                    peer.addresses.remove(0);
+                    let heard = peer.addresses.iter().enumerate();
+                    let oldest = heard.min_by(|(_, a), (_, b)| a.1.total_cmp(&b.1));
+                    let oldest = oldest.map_or(0, |(index, _)| index);
+                    peer.addresses.remove(oldest);
                 }
                 peer.addresses.push((ip, now));
             }
@@ -139,15 +163,16 @@ impl Peers {
     }
 
     pub fn forget_old(&mut self, now: f64) {
-        self.0.retain(|peer| now - peer.heard < GONE_AFTER);
+        self.list.retain(|peer| now - peer.heard < GONE_AFTER);
     }
 
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.list.clear();
+        self.gone.clear();
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Peer> {
-        self.0.iter()
+        self.list.iter()
     }
 
     /// Where a stream may be found, best first.
@@ -158,14 +183,14 @@ impl Peers {
                     .checked_shl(stream.stream_id.into())
                     .is_some_and(|bit| peer.sources & bit != 0)
         };
-        let peers = self.0.iter().filter(offers);
+        let peers = self.list.iter().filter(offers);
         let mut addresses: Vec<_> = peers.flat_map(Peer::addresses).collect();
         addresses.sort_by_key(|address| Adapter::rank(adapters, *address.ip()));
         addresses
     }
 
     pub fn name_of(&self, device_id: u64) -> Option<&str> {
-        let peer = self.0.iter().find(|peer| peer.device_id == device_id)?;
+        let peer = self.list.iter().find(|peer| peer.device_id == device_id)?;
         Some(&peer.name)
     }
 }

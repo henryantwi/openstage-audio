@@ -54,6 +54,21 @@ struct Program {
     talk: Talk,
 }
 
+impl Program {
+    /// Starts a new conversation. Its counters start at 1 again, so an answer in it
+    /// must not be taken for one to an instruction in the old conversation.
+    fn start_over(&mut self, nonce: u64, now: f64, order: &mut Option<Sent>) {
+        let device_id = self.found.device_id;
+        self.talk = Talk::Greeting(Greeting::new(device_id, nonce, now));
+        if let Some(sent) = order
+            && sent.is_for(&self.found)
+        {
+            sent.counters.clear();
+            sent.next = now;
+        }
+    }
+}
+
 /// An instruction on its way.
 #[derive(Clone, Debug)]
 pub struct Order {
@@ -68,6 +83,12 @@ struct Sent {
     counters: Vec<u32>,
     next: f64,
     outcome: Option<Outcome>,
+}
+
+impl Sent {
+    fn is_for(&self, found: &Found) -> bool {
+        (self.order.device_id, self.order.port) == (found.device_id, found.port)
+    }
 }
 
 pub struct Controller {
@@ -181,7 +202,7 @@ impl Controller {
                     found.address = Some(from);
                     found.records.clone_from(records);
                     if let Some(sent) = &mut self.order
-                        && (sent.order.device_id, sent.order.port) == (found.device_id, found.port)
+                        && sent.is_for(found)
                         && sent.counters.contains(request)
                     {
                         sent.outcome = Some(*outcome);
@@ -207,12 +228,12 @@ impl Controller {
             .find(|program| (program.found.device_id, program.found.port) == id);
         match known {
             _ if !heard => {} // it is closing
-            Some(Program { found, talk }) => {
-                if found.run_id != announcement.run_id {
-                    found.run_id = announcement.run_id;
-                    *talk = Talk::Greeting(Greeting::new(id.0, (self.random)(), now));
+            Some(program) => {
+                if program.found.run_id != announcement.run_id {
+                    program.found.run_id = announcement.run_id;
+                    program.start_over((self.random)(), now, &mut self.order);
                 }
-                found.name.clone_from(&announcement.name);
+                program.found.name.clone_from(&announcement.name);
             }
             None => self.programs.push(Program {
                 found: Found {
@@ -255,13 +276,13 @@ impl Controller {
         });
         self.announce(now, out);
         let Some(key) = &self.key else { return };
-        for Program { found, talk } in &mut self.programs {
-            let silent = matches!(talk, Talk::Talking { next, answered, .. }
+        for program in &mut self.programs {
+            let silent = matches!(&program.talk, Talk::Talking { next, answered, .. }
                 if *next > *answered && now - *answered > SILENT_AFTER + LOOK_EVERY);
             if silent {
-                let nonce = (self.random)();
-                *talk = Talk::Greeting(Greeting::new(found.device_id, nonce, now));
+                program.start_over((self.random)(), now, &mut self.order);
             }
+            let Program { found, talk } = program;
             match talk {
                 Talk::Greeting(greeting) => {
                     let is_it = |peer: &&crate::peers::Peer| {
@@ -284,7 +305,7 @@ impl Controller {
                 } => {
                     let to = call.address;
                     if let Some(sent) = &mut self.order
-                        && (sent.order.device_id, sent.order.port) == (found.device_id, found.port)
+                        && sent.is_for(found)
                         && sent.outcome.is_none()
                         && now >= sent.next
                     {
