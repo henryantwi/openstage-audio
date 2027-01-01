@@ -653,6 +653,30 @@ fn a_daw_that_hangs_leaves_a_gap_and_the_mix_stays_on_time() {
     assert!((before - after).abs() <= 6, "{before} ms, then {after} ms");
 }
 
+/// DAWs start and stop devices whenever their settings change, and wait for it.
+#[test]
+fn starting_and_stopping_is_quick() {
+    let _guard = exclusive(&format!("port = {}", free_port()));
+    let driver = load_driver();
+    assert_eq!(open(&driver, &[0], 256, true), ASE_OK);
+    let mut slowest = [Duration::ZERO; 2];
+    for cycle in 0..25 {
+        let started = Instant::now();
+        assert_eq!(call!(driver, start), ASE_OK);
+        slowest[0] = slowest[0].max(started.elapsed());
+        // From right away to well into its work.
+        std::thread::sleep(Duration::from_millis(cycle * 4));
+        let stopped = Instant::now();
+        assert_eq!(call!(driver, stop), ASE_OK);
+        slowest[1] = slowest[1].max(stopped.elapsed());
+    }
+    println!("starting and stopping took up to {slowest:?}");
+    assert!(
+        slowest.iter().max() < Some(&Duration::from_millis(400)),
+        "{slowest:?}"
+    );
+}
+
 #[test]
 fn problems_are_explained() {
     let message = |driver: &Driver| {

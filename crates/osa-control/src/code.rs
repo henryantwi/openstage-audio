@@ -102,7 +102,7 @@ impl SystemCode {
     }
 }
 
-/// The code as people see it, such as `K7QF3-2M9DX-T4B8W-HW3RA`.
+/// The code as people see it, such as `K7QF5-2M9D8-T4B8R-HW3R0`.
 impl fmt::Display for SystemCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut bytes = [0; 16];

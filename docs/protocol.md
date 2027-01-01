@@ -230,7 +230,7 @@ have a port, this also keeps two copies of a program from running at once.
 The computers of a system share a **system code** of 80 random bits. Programs make it, and
 people only copy it, because people would choose something that can be guessed.
 
-People see it as 4 groups of 5 letters and digits, such as `K7QF3-2M9DX-T4B8W-HW3RA`. The
+People see it as 4 groups of 5 letters and digits, such as `K7QF5-2M9D8-T4B8R-HW3R0`. The
 first 4 symbols of each group hold 5 bits each, highest first, in the alphabet
 `0123456789ABCDEFGHJKMNPQRSTVWXYZ`. The last one finds typing mistakes: it is
 `(1a + 3b + 5c + 7d + g) mod 32` for the values a to d of the group's other symbols and the

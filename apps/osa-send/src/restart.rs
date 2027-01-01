@@ -65,3 +65,48 @@ pub fn wait_for_port<T>(open: impl Fn() -> Result<T, String>) -> Result<T, Strin
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Where the program under test, which is this one, says that it was started again.
+    const REPORT: &str = "OSA_TEST_HANG";
+
+    #[test]
+    fn a_driver_that_hangs_does_not_end_the_show() {
+        let name = "restart::tests::a_driver_that_hangs_does_not_end_the_show";
+        if let Some(report) = std::env::var_os(REPORT) {
+            if std::env::var_os(RESTARTED).is_some() {
+                std::fs::write(report, std::process::id().to_string()).unwrap();
+                return;
+            }
+            unless_done(true, || std::thread::sleep(Duration::from_secs(3600)));
+        }
+        // Nothing happens if it does not hang.
+        unless_done(true, || {});
+
+        let report: PathBuf = std::env::temp_dir().join(format!("osa-hang-{}", std::process::id()));
+        let started = Instant::now();
+        let mut program = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(REPORT, &report)
+            .spawn()
+            .unwrap();
+        let first = program.id();
+        assert!(!program.wait().unwrap().success());
+        assert!(started.elapsed() < CLOSING_TIMEOUT + Duration::from_secs(5));
+        while !report.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "it did not start again"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let second: u32 = std::fs::read_to_string(&report).unwrap().parse().unwrap();
+        assert_ne!(first, second);
+        std::fs::remove_file(report).unwrap();
+    }
+}
