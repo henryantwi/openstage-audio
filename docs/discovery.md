@@ -232,6 +232,30 @@ because a DAW has until then to fill it.
 **A DAW that hangs leaves a gap.** After 200 ms the driver stops waiting to catch up. It notes
 how much time passed, so that the rest of the mix stays on time.
 
+## Phase 8: finding and connecting
+
+Three pretend computers ran on one real one, each with its own folder and ports, on a network
+that only exists inside the computer: the console's `osa-send` with 48 test tones, a small
+program in place of the DAW with our driver, and `osa-listen`. They were connected with `osa`.
+
+| What happened | Result |
+|---|---|
+| `osa-send` was killed and started again | The driver noticed after 4.8 seconds. Sound was back about 1 second after the start |
+| The DAW was killed and opened again | Sound was back after 1.1 seconds, without connecting again |
+| `osa-listen` was killed | The driver stopped sending the mix after 14 seconds |
+| `osa-listen` was started again | Sound was back after 1 second |
+
+Apart from those interruptions nothing was lost, and there was no silence.
+
+**A computer that comes back says so.** At first the sound took 4.9 seconds to return, because
+the driver kept asking at the sender's old port. Now a program that closes says goodbye, and
+one that hears it looks again at once.
+
+**Bluetooth headphones break up the sound.** With them as the default output, a recording of
+`osa-listen` had breaks. With the laptop's own speakers it had none.
+
+Not tried: real computers, where the firewall, the router and broadcast messages matter.
+
 ## Development machine
 
 | Item | Found |

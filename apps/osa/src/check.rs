@@ -1,11 +1,11 @@
 //! Looks for the usual reasons why computers do not find or hear each other.
 
-use std::time::Duration;
-
 use osa_live::{Computer, Desk, Port, adapters, device_id, load_code};
 use osa_transport::{DEFAULT_PORT, DISCOVERY_PORT, MIX_PORT, SEND_PORT};
 
 use crate::Result;
+use crate::connect::{does_not_answer, print_strangers};
+use crate::map::{look, silent, unique};
 
 pub fn check() -> Result<()> {
     let mut problems = Vec::new();
@@ -56,22 +56,28 @@ pub fn check() -> Result<()> {
     problems.extend(firewall::check());
 
     let key = code.ok().flatten().map(|code| code.key());
+    let paired = key.is_some();
     let mut desk = Desk::open(key)?;
-    desk.run(Duration::from_millis(2500), |_| false);
+    look(&mut desk);
     let me = device_id().unwrap_or(0);
     let found = desk.controller.found();
-    let mut names: Vec<_> = found
-        .filter(|found| found.device_id != me)
-        .map(|found| found.name.clone())
-        .collect();
-    names.sort_unstable();
-    names.dedup();
+    let found = found.filter(|found| found.device_id != me);
+    let mut names = unique(found.map(|found| found.name.as_str()));
+    if !paired {
+        // Without a code, they are all strangers.
+        let strangers = desk.controller.strangers().iter();
+        names = unique(strangers.map(|stranger| stranger.name.as_str()));
+    }
     let names = if names.is_empty() {
         "none".to_owned()
     } else {
         names.join(", ")
     };
     println!("\nOther computers found: {names}");
+    if paired {
+        print_strangers(&desk);
+    }
+    problems.extend(silent(&desk, me).iter().map(|name| does_not_answer(name)));
 
     println!();
     for problem in &problems {
@@ -91,6 +97,29 @@ mod firewall {
     const FIRST: u16 = DEFAULT_PORT;
     const LAST: u16 = DISCOVERY_PORT;
     const UDP: &str = "17";
+    /// How the files of our programs, and of those that use our device, start.
+    const PROGRAMS: [&str; 20] = [
+        "osa-",
+        "osa.exe",
+        "reaper",
+        "ableton live",
+        "adobe audition",
+        "ardour",
+        "bitwig",
+        "cakewalk",
+        "cubase",
+        "digital performer",
+        "fl.exe",
+        "fl64",
+        "mixbus",
+        "nuendo",
+        "obs64",
+        "protools",
+        "reason",
+        "samplitude",
+        "studio one",
+        "waveform",
+    ];
 
     #[derive(Debug, Default, PartialEq)]
     pub struct Rule {
@@ -150,7 +179,7 @@ mod firewall {
                 return true;
             };
             let file = program.rsplit('\\').next().unwrap_or(program);
-            file.starts_with("osa-") || file == "reaper.exe"
+            PROGRAMS.iter().any(|start| file.starts_with(start))
         }
     }
 
@@ -233,6 +262,10 @@ mod firewall {
             assert_eq!(problems(&[old]), 1);
             assert_eq!(problems(&[]), 1);
             assert_eq!(problems(&[ours, blocked]), 1);
+            for name in ["osa.exe", "osa-send.exe", "Cubase14.exe", "FL64.exe"] {
+                let blocked = blocked.replace("reaper.exe", name);
+                assert_eq!(problems(&[ours, &blocked]), 1, "{name}");
+            }
             assert_eq!(problems(&[blocked]), 2);
             // Allowing another program everything does not help ours.
             let program = r"v2.33|Action=Allow|Active=TRUE|Dir=In|App=C:\x.exe|Name=x|";

@@ -1,7 +1,11 @@
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, UdpSocket};
+use std::time::{Duration, Instant};
 
 use crate::store::{folder, write_new};
+
+/// How long another program, such as a virus scanner, may keep a file to itself.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 /// A number from the system's random generator that nobody can guess.
 pub fn random_id() -> u64 {
@@ -31,7 +35,16 @@ pub fn device_id() -> io::Result<u64> {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     };
-    if let Some(id) = read()? {
+    let started = Instant::now();
+    let existing = loop {
+        match read() {
+            Err(err) if err.kind() != ErrorKind::InvalidData && started.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => break result?,
+        }
+    };
+    if let Some(id) = existing {
         return Ok(id);
     }
     let id = random_id().max(1);

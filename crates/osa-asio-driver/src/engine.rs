@@ -6,7 +6,7 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,9 @@ use windows_sys::Win32::Media::timeGetTime;
 
 use crate::abi::*;
 use crate::mix::{self, MixSender};
-use crate::settings::{Settings, Source, write_status};
+use osa_live::settings::{Settings, Source};
+
+use crate::settings::write_status;
 use crate::status::Reporter;
 
 pub const INPUTS: usize = 48;
@@ -69,7 +71,7 @@ struct Position {
 struct Running {
     thread: JoinHandle<()>,
     quit: Arc<AtomicBool>,
-    _links: Links,
+    links: Links,
 }
 
 /// Everything that runs besides the audio thread. Each part stops when dropped, in
@@ -133,6 +135,8 @@ fn link(settings: &Settings, buffer_frames: usize) -> Result<(Links, Ends), Stri
 struct State {
     buffers: Option<Arc<Buffers>>,
     running: Option<Running>,
+    /// The host stopped from inside its callback, and that is not finished yet.
+    closing: bool,
     settings: Settings,
     buffer_frames: usize,
     /// What last went wrong, in words.
@@ -140,14 +144,35 @@ struct State {
 }
 
 #[derive(Default)]
-pub struct Engine {
+struct Shared {
     state: Mutex<State>,
+    /// Signalled when `closing` ends.
+    closed: Condvar,
+}
+
+#[derive(Default)]
+pub struct Engine {
+    /// The audio thread keeps this while it stops the driver, since the host may
+    /// release the driver in the meantime.
+    shared: Arc<Shared>,
     position: Arc<Position>,
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state once nothing is being closed any more, so that the port is free.
+    fn settled(&self) -> MutexGuard<'_, State> {
+        let closed = self.closed.wait_while(self.state(), |state| state.closing);
+        closed.unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Engine {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shared.state()
     }
 
     /// Input and output latency in frames.
@@ -278,7 +303,7 @@ impl Engine {
     }
 
     pub fn start(&self) -> AsioError {
-        let mut state = self.state();
+        let mut state = self.shared.settled();
         if state.running.is_some() {
             return ASE_OK;
         }
@@ -302,7 +327,7 @@ impl Engine {
                 state.running = Some(Running {
                     thread,
                     quit,
-                    _links: links,
+                    links,
                 });
                 ASE_OK
             }
@@ -312,20 +337,33 @@ impl Engine {
 
     /// Stops the audio thread. No callback runs after this returns.
     pub fn stop(&self) -> AsioError {
-        // The lock is released here, before waiting for the thread.
-        let running = self.state().running.take();
-        if let Some(Running {
+        let shared = Arc::clone(&self.shared);
+        let mut state = shared.settled();
+        let Some(running) = state.running.take() else {
+            return ASE_OK;
+        };
+        let Running {
             thread,
             quit,
-            _links,
-        }) = running
-        {
-            quit.store(true, Release);
-            // A host that stops from inside its own callback cannot wait for it.
-            if thread.thread().id() != std::thread::current().id() {
-                let _ = thread.join();
-            }
+            links,
+        } = running;
+        quit.store(true, Release);
+        // A host that stops from inside its own callback cannot wait for it.
+        if thread.thread().id() != std::thread::current().id() {
+            // The callback may need the lock until then.
+            drop(state);
+            let _ = thread.join();
+            drop(links);
+            return ASE_OK;
         }
+        // Meanwhile the host's other threads may go on, even to unload this DLL.
+        crate::stay_loaded();
+        state.closing = true;
+        drop(state);
+        drop(links);
+        // From here on, `self` may be gone.
+        shared.state().closing = false;
+        shared.closed.notify_all();
         ASE_OK
     }
 }

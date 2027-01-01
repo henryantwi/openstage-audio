@@ -41,7 +41,8 @@ Usage: osa-listen [options]
   --from <address>  Only play audio from this address, and ignore \"osa connect\".
                     For networks where the computers cannot find each other
   --port <n>        UDP port to listen on (default: 47801)
-  --seconds <n>     Stop after this long (default: until the window is closed)";
+  --seconds <n>     Stop after this long (default: until the window is closed)
+  --check-options   Only check that these options make sense, and then stop";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
@@ -50,6 +51,7 @@ pub struct Options {
     from: Option<IpAddr>,
     port: u16,
     seconds: Option<f64>,
+    only_check: bool,
 }
 
 impl Default for Options {
@@ -60,6 +62,7 @@ impl Default for Options {
             from: None,
             port: MIX_PORT,
             seconds: None,
+            only_check: false,
         }
     }
 }
@@ -100,6 +103,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
                 let seconds = value()?.parse().ok().filter(|&s: &f64| s > 0.0);
                 options.seconds = Some(seconds.ok_or("--seconds must be above zero")?);
             }
+            "--check-options" => options.only_check = true,
             _ => return Err(format!("unknown option {arg}\n\n{USAGE}").into()),
         }
     }
@@ -107,11 +111,18 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
 }
 
 fn main() -> ExitCode {
-    let options = match parse_options(std::env::args().skip(1)) {
+    let arguments = || std::env::args().skip(1);
+    let options = match parse_options(arguments()) {
+        Ok(Some(options)) if options.only_check => return ExitCode::SUCCESS,
         Ok(Some(options)) => options,
         Ok(None) => {
             tell(USAGE);
             return ExitCode::SUCCESS;
+        }
+        // Another program reads this, which cannot click on a message.
+        Err(err) if arguments().any(|argument| argument == "--check-options") => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
         }
         Err(err) => {
             tell(&err.to_string());

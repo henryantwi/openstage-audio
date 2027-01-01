@@ -12,6 +12,14 @@ use crate::Result;
 /// Part of CPAL's message for a resync request. It has no error kind of its own.
 const RESYNC: &str = "resynchronization was requested";
 
+/// Whether this program can use an audio system, such as ASIO.
+pub fn is_available(host: &str) -> bool {
+    let hosts = cpal::available_hosts().into_iter();
+    hosts
+        .map(|id| id.name())
+        .any(|name| name.eq_ignore_ascii_case(host))
+}
+
 /// Finds an input device by any part of its name, or the system's default one.
 /// `host` limits the search to one audio system, such as ASIO.
 pub fn find_device(host: Option<&str>, name: Option<&str>) -> Result<Device> {

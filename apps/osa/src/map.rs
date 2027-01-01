@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use osa_control::{Found, explain_sink, place, sink_name, stream_name};
 use osa_live::Desk;
-use osa_protocol::{Record, SinkRecord, StreamRef};
+use osa_protocol::{Outcome, Record, SinkRecord, SinkStatus, StreamRef};
 
 /// Everyone who is there has had several chances to say so by then.
 const LEAST: Duration = Duration::from_millis(2200);
@@ -46,6 +46,21 @@ pub fn look(desk: &mut Desk) -> Map {
         started.elapsed() > LEAST && controller.found().all(|found| !found.records.is_empty())
     });
     Map::new(&desk.controller.found().collect::<Vec<_>>())
+}
+
+/// Computers that were found, but have a program that does not answer.
+pub fn silent(desk: &Desk, me: u64) -> Vec<String> {
+    let found = desk.controller.found();
+    let silent = found.filter(|found| found.device_id != me && found.records.is_empty());
+    unique(silent.map(|found| found.name.as_str()))
+}
+
+/// Names in order, each only once.
+pub fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut names: Vec<_> = names.map(str::to_owned).collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 impl Map {
@@ -116,6 +131,12 @@ impl Map {
     pub fn describe(&self, sink: &Sink) -> String {
         let wanted = self.wanted(&sink.record);
         let mut text = match (sink.closed, wanted.as_str()) {
+            (true, _) if sink.record.status == SinkStatus::Manual => {
+                format!(
+                    "closed, and {}",
+                    explain_sink(SinkStatus::Manual, Outcome::Ok, "")
+                )
+            }
             (true, "") => "closed, and not connected".to_owned(),
             (true, wanted) => format!("closed, and will play {wanted}"),
             (false, wanted) => explain_sink(sink.record.status, sink.record.reason, wanted),
@@ -171,7 +192,6 @@ pub fn choose(names: &[&str], typed: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use osa_protocol::{Outcome, SinkStatus};
 
     fn program(device_id: u64, name: &str, records: Vec<Record>) -> Found {
         Found {

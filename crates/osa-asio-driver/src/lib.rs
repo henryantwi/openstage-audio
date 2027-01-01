@@ -481,6 +481,21 @@ pub extern "system" fn DllUnregisterServer() -> i32 {
     }
 }
 
+/// Keeps this DLL in memory until the program ends, whatever the host does.
+fn stay_loaded() {
+    use windows_sys::Win32::System::LibraryLoader::*;
+    let mut module: HMODULE = null_mut();
+    // SAFETY: an address inside this DLL identifies it. If this fails, the DLL stays
+    // loaded for as long as the host behaves, as before.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            (&raw const FACTORY).cast(),
+            &mut module,
+        );
+    }
+}
+
 /// Full path of this DLL, wherever it was loaded from.
 fn dll_path() -> std::io::Result<String> {
     use windows_sys::Win32::System::LibraryLoader::*;

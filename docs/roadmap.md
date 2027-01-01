@@ -16,14 +16,14 @@ Each phase ends with something that can be tested. There are no dates.
 | 9 | OSA Controller | A user can install OSA, patch channels on a grid and see problems, without the command line |
 | 10 | Virtual soundcheck | 48 recorded channels play from the DAW back into the WING |
 | 11 | Windows sound device | Ordinary Windows programs such as OBS can choose OSA directly |
-| 12 | Hardening | Pairing, authentication, soak tests and more mixers |
+| 12 | Hardening | Encrypted or authenticated audio, soak tests and more mixers |
 
 Phase 6 waits for the equipment, so later phases can start before it is done.
 
 ## The two products
 
 **OSA Virtual Soundcard** runs on every computer that sends or receives audio. It makes the
-network look like a sound card. Phases 2 to 7, 10 and 11 build it.
+network look like a sound card. Phases 2 to 8, 10 and 11 build it.
 
 **OSA Controller** is the patchbay. It shows every computer, and connects the outputs of one
 to the inputs of another:
@@ -44,8 +44,8 @@ It has to follow these rules:
 - **It protects the console.** It asks before it sends anything to the WING, because a wrong
   click could reach the loudspeakers during a show.
 
-Whoever can give instructions can change a show, so phase 8 must not accept them from just
-anyone on the network. The protocol requires authentication before that.
+Whoever can give instructions can change a show. So computers that share a system code only
+accept them from each other, and a computer can be locked during a show.
 
 ## Known difficulties
 

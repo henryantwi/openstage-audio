@@ -18,6 +18,10 @@ driver playing test tones.
 The DAW's stereo mix can now go to a third computer, for streaming with OBS. That has also only
 been tested on one computer, and not with OBS itself.
 
+The computers now find each other, and a system code keeps others out. Each one remembers what
+it plays and connects again by itself. Restarts have been tested with three pretend computers
+inside one real one. Pulled cables and new addresses have only been simulated.
+
 There is no deadline. The plan is to build everything, one phase at a time.
 
 ## What exists
@@ -28,10 +32,11 @@ It is a Rust workspace for Windows 11. Sending and the ASIO device are 48 kHz on
 |---|---|
 | `osa-devices` | Lists audio devices and what they report |
 | `osa-capture` | Records every channel of a device to its own WAV file |
-| `osa-send` | The bridge: captures a device, or makes test tones, and sends every channel |
+| `osa-send` | The bridge: captures a device, or makes test tones, and sends every channel to the computers connected to it |
 | `osa-receive` | Test receiver: checks or saves what arrives, and reports loss and delay |
 | `osa_asio.dll` | The "OpenStage Audio" ASIO device: 48 inputs, and 2 outputs for the DAW's mix, which it can send to another computer. It receives the network audio itself, so there is no separate receiver program |
 | `osa-listen` | Plays the DAW's mix on the streaming computer, in a window that OBS can capture |
+| `osa` | Gives the computers their system code, lists them, and connects one to another. The OSA Controller will do the same with a window |
 | `docs/protocol.md` | The OSA Protocol version 1 (draft) specification, with test vectors |
 
 ## Phases
@@ -48,8 +53,8 @@ The phases were reordered, so **the numbers differ from the brief's**:
 | 5 Receiver engine | 4 | Done |
 | 6 End to end, WING to Reaper | The MVP | Software built. Needs the WING and a run of several hours |
 | 7 Stereo mix out | Part of 8 | Software built, and tested on one computer. Needs a run between two, with Reaper and OBS |
-| 8 Finding and connecting | 6.11 | Next: computers find each other, take instructions and reconnect by themselves |
-| 9 OSA Controller | 7 | Not started. A patchbay with a grid, like Dante Controller |
+| 8 Finding and connecting | 6.11 | Software built, and tested on one computer. Needs a run between two or three |
+| 9 OSA Controller | 7 | Next. A patchbay with a grid, like Dante Controller |
 | 10 Virtual soundcheck | Part of 8 | Not started. 48 channels from the DAW back to the WING |
 | 11 Windows sound device | Rest of 6 | Not started. Needs a driver signed by Microsoft |
 | 12 Hardening | 9 | Not started |
@@ -70,6 +75,9 @@ The brief's phase 5, using an existing virtual device, was skipped.
 - **The protocol's main choices are made** (brief 6.3 to 6.6): 1 ms packets of 8 channels each,
   24-bit, big-endian, with a 52-byte header. 48 channels take about 61 Mbit/s on
   the wire.
+- **Discovery and control are our own, and small** (brief 6.11). Each program announces itself on
+  the local network, and takes signed instructions. The computer that plays keeps its own
+  connection and asks for the audio, so nothing central has to stay running.
 
 ## Main results
 
@@ -81,6 +89,8 @@ The brief's phase 5, using an existing virtual device, was skipped.
 | The DAW's stereo mix through a bad network (8% lost), one computer, 35 seconds | 3,147 packets lost, all recovered, no breaks in the sound |
 | 48 channels captured through ASIO, then a deliberately bad network (about 9% lost), to our driver, 4 runs of 10 seconds | No silence. Similar runs had 0 to 2 ms each |
 | Both laptops on Wi-Fi, 30 seconds, before lost packets were sent again | 92% lost, cause not found |
+| Sender stopped and started again, pretend computers on one real one | Sound back about 1 second after it started |
+| DAW stopped and started again, the same way | Sound back after about 1 second |
 | Laptop microphone to the test receiver, one computer, 10 seconds | No packets lost, no silence. Windows reported 3 glitches |
 | Simulated clocks 100 ppm apart, 10 minutes each way | Every sample correct |
 
@@ -94,6 +104,7 @@ two-laptop recordings were not checked sample by sample.
 - All 48 inputs recorded at once in Reaper. Only inputs 1, 2 and 48 have been.
 - Real sound, rather than test tones, between the two laptops.
 - The stereo mix between two computers, from Reaper itself, and into OBS.
+- Finding and connecting between real computers, with real firewalls and routers.
 - Separate channels from real hardware. The microphone's 4 channels are identical.
 - Both laptops on wired Ethernet. The sending laptop has no Ethernet port, so it needs an adapter.
 - Total delay from console to DAW. The driver holds audio for 100 ms by default, and the
@@ -101,13 +112,12 @@ two-laptop recordings were not checked sample by sample.
 
 Other limits:
 
-- **The mix can only be heard on another computer** that runs `osa-listen`, or on the same one
-  if `send_to` is `127.0.0.1`. It goes to one place at a time.
+- **The mix can only be heard through `osa-listen`**, not by choosing OSA as a microphone in a
+  Windows program. That is phase 11.
 - Nothing goes back to the WING yet.
-- The protocol only covers audio and requests to send it again. There is no discovery, control
-  channel or channel naming (brief 6.11), so the receiver's address is typed in by hand.
-- A sender that loses its device has to be restarted by hand.
-- Only one receiver is supported, and the audio is not encrypted or authenticated.
+- Channels cannot be rearranged or named yet: console channel 1 is always input 1. That is phase 9.
+- At most 4 computers can play the same audio.
+- Instructions are authenticated, but the audio itself is neither authenticated nor encrypted.
 
 ## Decisions from section 16 of the brief
 
@@ -131,4 +141,5 @@ Steinberg's ASIO SDK have to follow its terms too (GPLv3, or a signed agreement)
    recording all 48 inputs in Reaper.
 3. Connect the WING, record every channel, then run for several hours.
 4. Play Reaper's mix on a second computer, and capture it in OBS.
-5. Start phase 8.
+5. Connect the computers with `osa connect`, then restart each and pull its cable.
+6. Start phase 9, the OSA Controller.

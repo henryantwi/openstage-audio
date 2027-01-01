@@ -5,6 +5,7 @@ use std::time::Duration;
 use osa_control::SystemCode;
 use osa_live::{Desk, load_code, random_id, save_code};
 
+use crate::map::unique;
 use crate::{Result, ask, ask_yes_or_no};
 
 const LISTEN: Duration = Duration::from_millis(2500);
@@ -42,13 +43,14 @@ pub fn pair(replace: bool) -> Result<()> {
         .partition(|other| other.has_key);
     for (others, what) in [(&with, "with a system code"), (&without, "without one yet")] {
         if !others.is_empty() {
-            let mut names: Vec<_> = others.iter().map(|other| other.name.as_str()).collect();
-            names.sort_unstable();
-            names.dedup();
+            let names = unique(others.iter().map(|other| other.name.as_str()));
             println!("Found {what}: {}", names.join(", "));
         }
     }
-    println!();
+    println!(
+        "\nOnce this computer has the code, audio between it and computers without the same \
+         code stops.\nIt goes on when they have it too. Press Ctrl+C to change nothing.\n"
+    );
 
     let code = if ask_yes_or_no("Does one of your other computers already have a system code?")? {
         println!("To see it there, run \"osa code\".");
@@ -76,13 +78,7 @@ pub fn pair(replace: bool) -> Result<()> {
 
     let mut desk = Desk::open(Some(code.key()))?;
     desk.run(LISTEN, |_| false);
-    let mut names: Vec<_> = desk
-        .controller
-        .found()
-        .map(|found| found.name.as_str())
-        .collect();
-    names.sort_unstable();
-    names.dedup();
+    let names = unique(desk.controller.found().map(|found| found.name.as_str()));
     if !names.is_empty() {
         println!("Found with the same code: {}", names.join(", "));
     }

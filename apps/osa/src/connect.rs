@@ -3,13 +3,14 @@
 use std::time::Duration;
 
 use osa_control::{Connection, Order, Wanted, explain_outcome, place, sink_name};
+use osa_live::settings::Settings;
 use osa_live::{
     Computer, Desk, Port, device_id, folder, load_code, load_connection, save_connection,
 };
 use osa_protocol::{Connect, Outcome, SinkRecord, SinkStatus};
 use osa_transport::{DEFAULT_PORT, MIX_PORT};
 
-use crate::map::{Map, Sink, Source, choose, look};
+use crate::map::{Map, Sink, Source, choose, look, silent, unique};
 use crate::{Result, ask};
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,7 +33,10 @@ fn look_everywhere(desk: &mut Desk) -> Result<Map> {
     println!("Looking for computers...\n");
     let mut map = look(desk);
     let (me, computer) = (device_id()?, Computer::load()?);
-    for (sink_id, port, channels) in LOCAL_SINKS {
+    print_silent(&silent(desk, me));
+    // Without a valid file, the driver does not start at all.
+    let settings = Settings::load().unwrap_or_default();
+    for (sink_id, usual_port, channels) in LOCAL_SINKS {
         let open = |sink: &Sink| (sink.device_id, sink.record.sink_id) == (me, sink_id);
         // Once it was connected, or else the driver has been used here.
         let file = match sink_id {
@@ -45,6 +49,15 @@ fn look_everywhere(desk: &mut Desk) -> Result<Map> {
         let Ok(connection) = load_connection(sink_id) else {
             continue;
         };
+        let (port, by_hand) = match sink_id {
+            INPUTS => (settings.port, settings.from.is_some()),
+            _ => (usual_port, false),
+        };
+        let status = if by_hand {
+            SinkStatus::Manual
+        } else {
+            SinkStatus::Idle
+        };
         map.sinks.push(Sink {
             name: place(&computer.name, &sink_name(sink_id)),
             device_id: me,
@@ -52,7 +65,7 @@ fn look_everywhere(desk: &mut Desk) -> Result<Map> {
             record: SinkRecord {
                 sink_id,
                 channels,
-                status: SinkStatus::Idle,
+                status,
                 reason: Outcome::Ok,
                 locked: computer.locked,
                 revision: connection.revision,
@@ -66,7 +79,21 @@ fn look_everywhere(desk: &mut Desk) -> Result<Map> {
     Ok(map)
 }
 
-fn print_strangers(desk: &Desk) {
+/// Names those that were found but do not answer.
+fn print_silent(names: &[String]) {
+    for name in names {
+        println!("{}\n", does_not_answer(name));
+    }
+}
+
+pub fn does_not_answer(name: &str) -> String {
+    format!(
+        "{name} was found, but does not answer. A firewall is probably in the way: run \
+         \"osa check\" on {name}."
+    )
+}
+
+pub fn print_strangers(desk: &Desk) {
     for (has_key, what) in [
         (
             true,
@@ -75,13 +102,8 @@ fn print_strangers(desk: &Desk) {
         (false, "has no system code yet. Run \"osa pair\" there"),
     ] {
         let strangers = desk.controller.strangers().iter();
-        let mut names: Vec<_> = strangers
-            .filter(|stranger| stranger.has_key == has_key)
-            .map(|stranger| stranger.name.as_str())
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        for name in names {
+        let strangers = strangers.filter(|stranger| stranger.has_key == has_key);
+        for name in unique(strangers.map(|stranger| stranger.name.as_str())) {
             println!("{name} was found too, but it {what}.");
         }
     }
@@ -90,7 +112,8 @@ fn print_strangers(desk: &Desk) {
 const NOT_ALL_THERE: &str = "\
 Is something missing? A computer only shows up while its OSA program runs.
 A DAW counts as closed while its audio device is: in REAPER, press play or click on
-its window. If that is not it, run \"osa check\".";
+its window. An older version does not show up, and neither does an osa-send that was
+started with an address. If that is not it, run \"osa check\".";
 
 fn print_sources(map: &Map) {
     println!("What can be heard:");
@@ -171,7 +194,9 @@ pub fn connect(source: Option<&str>, destination: Option<&str>) -> Result<()> {
     if same && (source.stream.stream_id, sink.record.sink_id) == (MIX, INPUTS) {
         return Err("that would send the DAW's mix back into its own inputs, which howls".into());
     }
-    println!();
+    if destination.is_none() {
+        println!();
+    }
     change(&mut desk, sink, Some(source))
 }
 
@@ -255,13 +280,25 @@ fn change(desk: &mut Desk, sink: &Sink, source: Option<&Source>) -> Result<()> {
 
 /// Changes what a program on this computer will play when it is started.
 fn change_closed(sink: &Sink, source: Option<&Source>) -> Result<()> {
-    if sink.record.locked {
-        let why = explain_outcome(Outcome::Locked);
+    let refusal = if sink.record.status == SinkStatus::Manual {
+        Some(Outcome::Manual)
+    } else if sink.record.locked {
+        Some(Outcome::Locked)
+    } else {
+        None
+    };
+    if let Some(refusal) = refusal {
+        let why = explain_outcome(refusal);
         return Err(format!("{} was not changed: {why}", sink.name).into());
     }
     // While we have the port, the program cannot start and write the same file.
-    let _closed = Port::open(([0, 0, 0, 0], sink.port).into())
-        .map_err(|_| format!("{} is being opened right now. Please try again", sink.name))?;
+    let _closed = Port::open(([0, 0, 0, 0], sink.port).into()).map_err(|_| {
+        format!(
+            "{} was not changed, because another program uses its port: one that is just \
+                 starting, an older version, or osa-receive. Close it, or try again in a moment",
+            sink.name
+        )
+    })?;
     let connection = Connection {
         revision: sink.record.revision.wrapping_add(1),
         wanted: source.map(|source| Wanted {

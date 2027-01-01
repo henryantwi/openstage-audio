@@ -9,10 +9,14 @@ It can also carry the DAW's stereo mix to a third computer, for streaming:
 
     DAW -> Ethernet -> streaming laptop -> OBS
 
-**Status:** phases 6 and 7. OSA can capture every input channel of an audio device, send it over
-a network, ask again for packets that get lost, and play what arrives through an ASIO device
-that DAWs can record from. That device can send the DAW's stereo mix to another computer. OSA
-has not been tried with a WING, with OBS, or for several hours.
+The computers find each other, remember who plays what, and connect again by themselves after
+a restart.
+
+**Status:** phase 8. OSA can capture every input channel of an audio device, send it over a
+network, ask again for packets that get lost, and play what arrives through an ASIO device that
+DAWs can record from. That device can send the DAW's stereo mix to another computer. OSA has
+not been tried with a WING, with OBS, or for several hours, and finding and connecting has only
+been tested on one computer.
 
 ## List your audio devices
 
@@ -63,12 +67,12 @@ Build it, then install it from PowerShell running as administrator:
     cargo build --release -p osa-asio-driver
     ./scripts/install-driver.ps1 -AllowNetwork
 
-`-AllowNetwork` adds a Windows Firewall rule for UDP port 47800, open only to computers on
-the same local network. Leave it out to manage the firewall yourself.
+`-AllowNetwork` adds a Windows Firewall rule for UDP ports 47800 to 47803, open only to
+computers on the same local network. Leave it out to manage the firewall yourself.
 
-Choose "OpenStage Audio" as the ASIO device in a 64-bit DAW, then start `osa-send` on the
-other computer with this one's address (see below). Close `osa-receive` first, since only
-one program can receive at a time.
+Choose "OpenStage Audio" as the ASIO device in a 64-bit DAW, then connect it to the computer
+with the console (see below). Close `osa-receive` first, since only one program can use a port
+at a time.
 
 The DAW's ASIO configuration button opens the settings file, where you can change:
 
@@ -77,12 +81,12 @@ The DAW's ASIO configuration button opens the settings file, where you can chang
 | `source` | `network` | `tones` plays test tones instead: 100 Hz on input 1, 200 Hz on input 2, and so on |
 | `delay_ms` | `100` | How long to hold audio before playing it, which is also about how long there is to replace lost packets, less one DAW buffer. Raise it if there are gaps |
 | `port` | `47800` | UDP port to receive on |
-| `from` | anyone | Only accept audio from this address |
-| `send_to` | nowhere | Send outputs 1 and 2 to this address, where `osa-listen` plays them |
+| `from` | as connected | Only play audio from this address, and ignore `osa connect` for the inputs |
+| `send_to` | as connected | Always send outputs 1 and 2 to this address as well |
 
 Reopen the audio device to apply changes. While the DAW runs, `status.txt` in the same
-folder (`%LOCALAPPDATA%\OpenStage Audio`) shows lost packets, gaps and the difference between
-the two computers' clocks.
+folder (`%LOCALAPPDATA%\OpenStage Audio`) shows who it is connected to, lost packets, gaps and
+the difference between the two computers' clocks.
 
 When packets are lost, the driver asks the sender for them again. If the status says that
 this is not working, check that both computers run the same version of OSA. If the receiving
@@ -92,7 +96,90 @@ To remove the driver and the firewall rule:
 
     ./scripts/install-driver.ps1 -Uninstall
 
-## Send audio over a network
+## Connect the computers
+
+Build the tool, and the program that plays the mix on the streaming computer:
+
+    cargo build --release -p osa -p osa-listen
+
+**1. Let them through the firewall.** On every computer that does not have the driver, run
+this from PowerShell as administrator. `-Remove` undoes it. If PowerShell says that running
+scripts is disabled, put `powershell -ExecutionPolicy Bypass -File` in front of it.
+
+    ./scripts/allow-network.ps1
+
+**2. Give them the same system code.** On the first computer, `osa pair` makes one. On the
+others, it asks you to type it in. Computers with another code, or none, are refused when they
+ask for audio or try to change anything.
+
+    osa pair
+
+**3. Start the programs.** On the computer with the console:
+
+    ./target/asio/release/osa-send.exe --device wing --host asio
+
+Open the DAW on the second computer, and `osa-listen` on the streaming computer.
+
+**4. Connect them**, from any of the computers. It lists what there is and asks what to play
+where:
+
+    osa connect
+
+With computers named `Stage`, `Studio` and `Stream`, these do the same:
+
+    osa connect stage/console studio/inputs
+    osa connect studio/mix stream/speakers
+
+That is only needed once. Each computer remembers what it plays, and asks for it again after a
+restart, a pulled cable or a new address. `osa` itself does not have to stay open.
+
+More that it can do:
+
+| Command | What it does |
+|---|---|
+| `osa list` | Shows every computer, what it offers and who hears whom |
+| `osa disconnect` | Makes a computer play nothing |
+| `osa name Stage` | Changes what the others call this computer |
+| `osa lock` | Stops other computers from changing this one's connections, for example during a show. `osa unlock` allows it again |
+| `osa check` | Looks for problems with the network and the firewall |
+| `osa autostart osa-send --device wing --host asio` | Starts a program when you sign in to Windows. It starts the one in the same folder, so on the computer with the console, use `target/asio/release/osa.exe` for this |
+| `osa pair --new` | Replaces the system code, for example when someone should no longer have it |
+
+**About security.** The code proves who gives instructions, and who may receive audio. It does
+not hide the audio, which is not encrypted, so only use a network you trust. A computer that
+was never paired accepts instructions from anyone.
+
+If the computers cannot find each other, run `osa check` on both. Some networks, such as guest
+Wi-Fi, keep computers apart. If they can reach each other but not find each other, give
+addresses by hand: `osa-send 192.168.1.20`, and `from` or `send_to` in the driver's settings.
+
+### While it sends
+
+Check that `osa-send` says it is sending as many channels as you expect. `--host asio` keeps it
+from using the device through standard Windows audio, which often offers fewer.
+
+The device must run at 48 kHz. `osa-send` shows the level of each channel, glitches reported by
+the system, audio lost because the computer was too busy, packets that could not be sent, and
+who is listening. If the device is unplugged or stops, it keeps trying until the device is back.
+
+It keeps a computer that is plugged in from going to sleep by itself. On battery, Windows may
+do that anyway, and so can closing a laptop's lid.
+
+It sends to 4 computers at most, and to fewer when the network is too slow for that.
+
+### The mix, in OBS
+
+Everything that the DAW plays on outputs 1 and 2 plays on the streaming computer. In OBS, add an
+"Application Audio Capture" source and choose `osa-listen`. Keep its window open, and do not
+capture the desktop audio too, or the mix is streamed twice.
+
+`osa-listen` holds audio for 200 ms to leave time for repairs, so delay the video in OBS to
+match. Change that with `--delay`, and use `--device` to play somewhere other than the default
+output. If the sound output is unplugged, it keeps trying until there is one again.
+
+Nothing in the mix goes back to the WING.
+
+## Test a network
 
 On the receiving computer:
 
@@ -104,51 +191,6 @@ It prints its address. On the sending computer, use that address:
 
 This sends a test tone on each of 48 channels. The receiver checks every sample and
 reports lost packets and delays. Leave out `--no-save` to save each channel as a WAV file.
-
-To send real audio, name the device. Any part of its name will do:
-
-    ./target/asio/release/osa-send.exe 192.168.1.20 --device wing --host asio
-
-Check that it says it is sending as many channels as you expect. `--host asio` keeps it from
-using the device through standard Windows audio, which often offers fewer.
-
-The device must run at 48 kHz. While it sends, `osa-send` shows the level of each channel,
-glitches reported by the system, audio lost because the computer was too busy, and packets
-that could not be sent. It cannot tell whether they arrive, so check the receiver too.
-
-`osa-send` keeps a computer that is plugged in from going to sleep by itself. On battery,
-Windows may do that anyway, and so can closing a laptop's lid. If the device is unplugged or
-stops, `osa-send` ends with an error, and has to be started again.
-
-If nothing arrives, allow `osa-receive` through the receiving computer's firewall. The
-audio is not encrypted or authenticated, so only use a network you trust.
-
-## Send the DAW's mix to another computer
-
-`osa-listen` plays the mix on the computer that streams it:
-
-    cargo build --release -p osa-listen
-    ./target/release/osa-listen.exe
-
-Its window shows that computer's address. On the computer with the DAW, add the address to the
-driver's settings file, then reopen the audio device:
-
-    send_to = 192.168.1.30
-
-Everything that the DAW plays on outputs 1 and 2 now plays on the streaming computer. In OBS,
-add an "Application Audio Capture" source and choose `osa-listen`. Keep its window open, and do
-not capture the desktop audio too, or the mix is streamed twice.
-
-If the window keeps waiting, allow the mix through the streaming computer's firewall, from
-PowerShell running as administrator:
-
-    New-NetFirewallRule -DisplayName 'OpenStage Audio mix' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 47801 -RemoteAddress LocalSubnet
-
-`osa-listen` holds audio for 200 ms to leave time for repairs, so delay the video in OBS to
-match. Change that with `--delay`, and use `--device` to play somewhere other than the default
-output. If the sound output is unplugged, it keeps trying until there is one again.
-
-The mix only goes to one computer, and nothing in it goes back to the WING.
 
 ## Licence
 

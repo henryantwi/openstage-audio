@@ -5,10 +5,11 @@
 //! whatever happens to the device.
 
 mod restart;
+mod screen;
 mod tones;
 
 use std::error::Error;
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::DeviceTrait;
 use cpal::{FromSample, I24, SizedSample};
 use osa_control::SourceConfig;
-use osa_input::{choose_config, describe, find_device, listen, meter_rows};
+use osa_input::{choose_config, describe, find_device, is_available, listen, meter_rows};
 use osa_live::{
     Job, Network, NetworkConfig, Paced, Port, QueueReader, SendStats, Source, Stats, Totals,
     device_id, load_code, queue, send, session_id,
@@ -26,6 +27,7 @@ use osa_live::{
 use osa_protocol::SampleFormat;
 use osa_transport::{DEFAULT_PORT, SEND_PORT, StreamConfig, stay_awake};
 
+use screen::{say, warn};
 use tones::Tones;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -44,6 +46,10 @@ const DEVICE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_ID: u16 = 0;
 /// How often to look for a device that is gone.
 const RETRY_AFTER: Duration = Duration::from_secs(2);
+/// A driver that takes longer than this to close or open a device hangs. Opening one
+/// can rightly take a while.
+const CLOSING_TIMEOUT: Duration = Duration::from_secs(5);
+const OPENING_TIMEOUT: Duration = Duration::from_secs(30);
 
 const USAGE: &str = "\
 Sends every input channel of an audio device to other computers.
@@ -66,7 +72,8 @@ Usage: osa-send [receiver address] [options]
                       (default: the most the device offers, or 48 test tones)
   --seconds <n>       Stop after this long (default: until Ctrl+C)
   --port <n>          UDP port to use when there is no address (default: 47802)
-  --no-resend         Do not send lost packets again when the receiver asks";
+  --no-resend         Do not send lost packets again when the receiver asks
+  --check-options     Only check that these options make sense, and then stop";
 
 #[derive(Debug)]
 struct Options {
@@ -78,21 +85,25 @@ struct Options {
     seconds: Option<f64>,
     port: u16,
     resend: bool,
+    only_check: bool,
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let result = run();
+    if let Err(err) = &result {
+        warn(format!("error: {err}"));
+    }
+    screen::finish();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
-        }
+        Err(_) => ExitCode::FAILURE,
     }
 }
 
 fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     let (mut target, mut device, mut host) = (None, None, None);
     let (mut channels, mut seconds, mut port, mut resend) = (None, None, None, true);
+    let mut only_check = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -103,6 +114,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
             "--seconds" => seconds = Some(value()?.parse()?),
             "--port" => port = Some(value()?.parse()?),
             "--no-resend" => resend = false,
+            "--check-options" => only_check = true,
             _ if arg.starts_with('-') || target.is_some() => {
                 return Err(format!("unexpected {arg:?}\n\n{USAGE}").into());
             }
@@ -129,6 +141,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
         seconds,
         port: port.unwrap_or(SEND_PORT),
         resend,
+        only_check,
     }))
 }
 
@@ -208,7 +221,6 @@ impl Capture {
     fn watch(&self, sending: &SendStats, outlet: &Outlet, ended: impl Fn() -> bool) {
         let started = Instant::now();
         let live = std::io::stdout().is_terminal();
-        let mut drawn = false;
         let mut failed_before = 0;
         let mut log = Log::default();
         while !ended() && self.fatal.get().is_none() {
@@ -217,14 +229,8 @@ impl Capture {
                 log.note(outlet);
                 continue;
             }
-            let rows = meter_rows(&self.stats.take_live_peaks());
-            if drawn {
-                print!("\x1b[{}A", rows.len() + 2);
-            }
-            for row in rows {
-                println!("\x1b[2K{row}");
-            }
-            println!("\x1b[2K{}", outlet.describe());
+            let mut rows = meter_rows(&self.stats.take_live_peaks());
+            rows.push(outlet.describe());
             let failed = sending.failed.load(Relaxed);
             let mut trouble = String::new();
             if failed > failed_before {
@@ -234,14 +240,13 @@ impl Capture {
             if failed > 0 {
                 trouble += &format!("{failed} packets not sent, ");
             }
-            println!(
-                "\x1b[2K{trouble}{:.0} s, {} glitches, {:.0} ms lost on this computer (Ctrl+C to stop)",
+            rows.push(format!(
+                "{trouble}{:.0} s, {} glitches, {:.0} ms lost on this computer (Ctrl+C to stop)",
                 started.elapsed().as_secs_f64(),
                 self.stats.glitches(),
                 self.lost_ms(),
-            );
-            let _ = std::io::stdout().flush();
-            drawn = true;
+            ));
+            screen::show(rows);
         }
     }
 
@@ -252,26 +257,26 @@ impl Capture {
 
     fn report(&self) {
         let peaks = self.stats.overall_peaks();
-        println!("\nPeak level of each channel:");
+        say!("\nPeak level of each channel:");
         for row in meter_rows(&peaks) {
-            println!("{row}");
+            say!("{row}");
         }
-        println!(
+        say!(
             "\nCaptured {:.1} s from {}",
             self.stats.captured_frames.load(Relaxed) as f64 / f64::from(SAMPLE_RATE),
             self.name
         );
-        println!(
+        say!(
             "Glitches reported by the system: {}, lost because this computer was busy: {:.1} ms",
             self.stats.glitches(),
             self.lost_ms()
         );
         if self.stats.glitches() > 0 {
             let times = self.stats.glitch_times(SAMPLE_RATE);
-            println!("First glitches at: {times}");
+            say!("First glitches at: {times}");
         }
         if peaks.iter().all(|&peak| peak == 0.0) {
-            println!("Every channel is completely silent. Check that the input is not muted.");
+            say!("Every channel is completely silent. Check that the input is not muted.");
         }
     }
 }
@@ -285,7 +290,7 @@ enum Outlet {
 }
 
 impl Outlet {
-    fn open(options: &Options) -> Result<Self> {
+    fn open(options: &Options, quit: &AtomicBool) -> Result<Self> {
         let Some(target) = options.target else {
             let source = SourceConfig {
                 stream_id: STREAM_ID,
@@ -298,7 +303,7 @@ impl Outlet {
                 sink: None,
                 source: Some(source.clone()),
             };
-            let network = restart::wait_for_port(|| Network::start(config()))?;
+            let network = restart::wait_for_port(quit, || Network::start(config()))?;
             return Ok(Self::Managed(network));
         };
         let any = match target {
@@ -345,7 +350,7 @@ impl Log {
     fn note(&mut self, outlet: &Outlet) {
         let text = outlet.describe();
         if text != self.0 {
-            println!("{text}");
+            say!("{text}");
             self.0 = text;
         }
     }
@@ -353,9 +358,18 @@ impl Log {
 
 fn run() -> Result<()> {
     let Some(options) = parse_options(std::env::args().skip(1))? else {
-        println!("{USAGE}");
+        say!("{USAGE}");
         return Ok(());
     };
+    if options.only_check {
+        // Whether the device is there does not matter, as it may come later.
+        return match &options.host {
+            Some(host) if !is_available(host) => {
+                Err(format!("this osa-send was built without {}", host.to_uppercase()).into())
+            }
+            _ => Ok(()),
+        };
+    }
     let quit = Arc::new(AtomicBool::new(false));
     let on_ctrl_c = Arc::clone(&quit);
     ctrlc::set_handler(move || {
@@ -366,40 +380,44 @@ fn run() -> Result<()> {
     })?;
     stay_awake();
 
-    let outlet = Outlet::open(&options)?;
+    let outlet = Outlet::open(&options, &quit)?;
     let started = Instant::now();
     let left = || options.seconds.map(|s| s - started.elapsed().as_secs_f64());
     if let Outlet::Fixed(..) = outlet {
-        return send_once(&options, &outlet, options.seconds, &quit);
+        return send_once(&options, &outlet, options.seconds, &quit, &mut false);
     }
     if let Err(err) = load_code() {
-        eprintln!("This computer's system code cannot be read, so nobody can connect: {err}");
+        warn(format!(
+            "This computer's system code cannot be read, so nobody can connect: {err}"
+        ));
     }
+    let time_is_up = || left().is_some_and(|left| left <= 0.0);
     let mut last_problem = String::new();
+    // Whether the device has worked before, perhaps in the program that this replaces.
+    let mut worked = restart::is_again();
     loop {
-        let result = send_once(&options, &outlet, left(), &quit);
-        let over = || quit.load(Relaxed) || left().is_some_and(|left| left <= 0.0);
+        let result = send_once(&options, &outlet, left(), &quit, &mut worked);
         let Err(problem) = result else {
             return Ok(());
         };
         let problem = problem.to_string();
-        if over() {
-            return Err(problem.into());
-        }
         // Not the same words every two seconds, all night.
         if problem != last_problem {
-            eprintln!(
+            warn(format!(
                 "{problem}\nTrying again every {} seconds.",
                 RETRY_AFTER.as_secs()
-            );
-            last_problem = problem;
+            ));
+            last_problem.clone_from(&problem);
         }
         let failed = Instant::now();
-        while failed.elapsed() < RETRY_AFTER && !over() {
+        while failed.elapsed() < RETRY_AFTER && !quit.load(Relaxed) && !time_is_up() {
             std::thread::sleep(Duration::from_millis(50));
         }
-        if over() {
+        if quit.load(Relaxed) {
             return Ok(());
+        }
+        if time_is_up() {
+            return Err(problem.into());
         }
     }
 }
@@ -410,12 +428,23 @@ fn send_once(
     outlet: &Outlet,
     seconds: Option<f64>,
     quit: &AtomicBool,
+    worked: &mut bool,
 ) -> Result<()> {
+    let managed = matches!(outlet, Outlet::Managed(_));
+    let again = || managed && !quit.load(Relaxed);
     let (capture, source, channels): (_, Box<dyn Source + Send>, _) = match &options.device {
         Some(name) => {
-            let (capture, reader) = Capture::start(name, options)?;
+            // The first time, somebody is there who can see what the driver wants.
+            // Later it may be showing a message to an empty room.
+            let (capture, reader) = if managed && *worked {
+                let open = || Capture::start(name, options);
+                restart::unless_stuck(OPENING_TIMEOUT, &again, open)?
+            } else {
+                Capture::start(name, options)?
+            };
+            *worked = true;
             let channels = capture.channels;
-            println!(
+            say!(
                 "Sending {channels} channels from {} (Ctrl+C to stop)",
                 capture.name
             );
@@ -423,7 +452,7 @@ fn send_once(
         }
         None => {
             let channels = options.channels.unwrap_or(48);
-            println!("Sending {channels} channels of test tones (Ctrl+C to stop)");
+            say!("Sending {channels} channels of test tones (Ctrl+C to stop)");
             let tones = Tones::new(channels.into());
             (None, Box::new(tones), channels)
         }
@@ -447,7 +476,7 @@ fn send_once(
         ..Job::new(config, outlet.port())
     };
 
-    // Sending has a thread of its own, because writing to a console can block.
+    // Sending has a thread of its own, so that nothing holds it up.
     let stats = SendStats::default();
     let requests = outlet.port().requests();
     let stop = AtomicBool::new(false);
@@ -483,10 +512,9 @@ fn send_once(
     };
     if let Some(problem) = &problem {
         // Said now, because closing a driver whose device has gone can take a while.
-        eprintln!("{problem}. Closing it.");
+        warn(format!("{problem}. Closing it."));
     }
-    let again = matches!(outlet, Outlet::Managed(_)) && !quit.load(Relaxed);
-    restart::unless_done(again, || drop(capture));
+    restart::unless_stuck(CLOSING_TIMEOUT, &again, || drop(capture));
     if let Some(problem) = problem {
         return Err(problem.into());
     }
@@ -503,23 +531,23 @@ fn send_once(
 fn report(totals: &Totals, stats: &SendStats, resend: bool) {
     let pauses = stats.pauses.load(Relaxed);
     let bad_requests = stats.bad_requests.load(Relaxed);
-    println!(
+    say!(
         "Sent {} packets in {:.1} s ({:.1} Mbit/s)",
         stats.packets.load(Relaxed),
         totals.seconds,
         totals.bytes as f64 * 8.0 / totals.seconds / 1e6
     );
     if resend {
-        println!(
+        say!(
             "Sent {} of them again, because the receiver asked",
             stats.resent.load(Relaxed)
         );
     }
     if bad_requests > 0 {
-        println!("Ignored {bad_requests} packets that were not valid requests for this stream");
+        say!("Ignored {bad_requests} packets that were not valid requests for this stream");
     }
     if pauses > 0 {
-        println!("This computer paused the sender {pauses} times for over 100 ms");
+        say!("This computer paused the sender {pauses} times for over 100 ms");
     }
 }
 

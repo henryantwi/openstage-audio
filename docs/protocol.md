@@ -279,7 +279,11 @@ The computer's name follows, and then the signature, which is all zeros without 
   announcement straight to the other's own port. That makes its own firewall expect packets
   from there.
 - An announcement can be a recording of an old one. So it is **only a hint** where to look,
-  and **must not** end or change a connection. It may make a program ask sooner.
+  and **must not** end or change a connection. It may make a program ask sooner, but programs
+  **must** limit how often, so that recordings cannot make them flood the network.
+- Leaving only counts for the run ID in it. Programs **should** remember which runs have
+  left, and ignore all their other announcements: a recording of an old run would otherwise
+  hide the program that runs now, or bring back one that is gone.
 - Announcements with another key tag or a wrong signature **must not** be used for
   anything, except to tell people about them, and to answer a computer without a code that
   asks who is there.
@@ -322,7 +326,8 @@ the middle from passing packets on and pretending to be the other side.
 
 A recording of an old conversation is useless, because the nonces are new each time. The
 answering side **must** remember the counter of a conversation for as long as its nonce would
-be accepted.
+be accepted. If it has no memory left for that, it **must** refuse new conversations, and not
+forget old ones.
 
 ### Kinds
 
@@ -348,6 +353,11 @@ The **destination** decides what it plays, saves that, and keeps asking for it. 
   lease ends 15 seconds after the last Lease. Then the source **must** stop sending.
 - Without a Grant for 5 seconds, the destination starts again with Hello, at all addresses
   that the source may have. It goes on playing what still arrives.
+- A destination also sends a Lease 0.2 seconds after it first got a Grant. If Hellos to
+  several addresses were answered, this one settles which of them gets the audio.
+- When its source is on a better network than the one in use, such as a cable instead of
+  Wi-Fi, a destination **should** try a Hello there while the audio goes on, and move once
+  that is answered. OSA tries after 3 seconds, and then at most every 30 seconds.
 - A lease belongs to a destination of a device, not to an address. If that destination asks
   from another address, the audio goes there, and no longer to the old one.
 - If two running programs say that they are the same destination of the same device, one

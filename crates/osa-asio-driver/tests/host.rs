@@ -87,6 +87,11 @@ static CALLS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicPtr<Object> = AtomicPtr::new(null_mut());
 /// The callback that takes much too long, counting from 1, or 0 for none.
 static SLOW_CALL: AtomicUsize = AtomicUsize::new(0);
+/// The callback that stops the driver, counting from 1, or 0 for none.
+static STOPPING_CALL: AtomicUsize = AtomicUsize::new(0);
+/// Whether it has begun to do that, and whether it has finished.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static STOPPED: AtomicBool = AtomicBool::new(false);
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// Runs one test at a time, with its own driver settings.
@@ -124,11 +129,18 @@ fn mix_tone(output: usize, frame: u64) -> i32 {
 }
 
 fn on_buffer(half: i32) {
-    if CALLS.fetch_add(1, SeqCst) + 1 == SLOW_CALL.load(SeqCst) {
+    let count = CALLS.fetch_add(1, SeqCst) + 1;
+    if count == SLOW_CALL.load(SeqCst) {
         std::thread::sleep(Duration::from_millis(400));
     }
     // Hosts query the driver from the callback, so that must never deadlock.
     let driver = std::mem::ManuallyDrop::new(Driver(ACTIVE.load(SeqCst)));
+    if count == STOPPING_CALL.load(SeqCst) {
+        STOPPING.store(true, SeqCst);
+        assert_eq!(call!(driver, stop), ASE_OK);
+        STOPPED.store(true, SeqCst);
+        return;
+    }
     let mut position = Split64::default();
     assert_eq!(
         call!(driver, get_sample_position, &mut position, null_mut()),
@@ -675,6 +687,38 @@ fn starting_and_stopping_is_quick() {
         slowest.iter().max() < Some(&Duration::from_millis(400)),
         "{slowest:?}"
     );
+}
+
+/// Some DAWs stop a device from inside its callback, while another thread goes on.
+#[test]
+fn stopping_from_the_callback_is_finished_before_anything_else_starts() {
+    let _guard = exclusive(&format!("port = {}", free_port()));
+    for release in [false, false, false, true] {
+        let driver = load_driver();
+        assert_eq!(open(&driver, &[0], 256, false), ASE_OK);
+        STOPPING.store(false, SeqCst);
+        STOPPED.store(false, SeqCst);
+        STOPPING_CALL.store(10, SeqCst);
+        assert_eq!(call!(driver, start), ASE_OK);
+        while !STOPPING.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        STOPPING_CALL.store(0, SeqCst);
+        if release {
+            // Nothing of the driver runs after this.
+            drop(driver);
+        } else {
+            assert_eq!(call!(driver, dispose_buffers), ASE_OK);
+            assert_eq!(open(&driver, &[0], 256, false), ASE_OK);
+            // The port is free again.
+            assert_eq!(call!(driver, start), ASE_OK);
+            assert_eq!(call!(driver, stop), ASE_OK);
+        }
+        // It only has to return from there.
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(STOPPED.load(SeqCst));
+    }
 }
 
 #[test]

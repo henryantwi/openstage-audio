@@ -10,7 +10,9 @@ use osa_live::{ReceiveStats, SendStats, Stats, Watcher, decibels};
 
 use crate::engine::SAMPLE_RATE;
 use crate::mix::MixSender;
-use crate::settings::{Settings, write_status};
+use osa_live::settings::Settings;
+
+use crate::settings::write_status;
 
 /// What there is to report.
 struct Scene {

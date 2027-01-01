@@ -13,6 +13,7 @@ mod port;
 mod queue;
 mod secret;
 mod send;
+pub mod settings;
 mod store;
 
 pub use adapters::{adapters, discovery_port};

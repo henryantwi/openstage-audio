@@ -1,14 +1,17 @@
 //! Runs the real program, next to a computer that lives in this test.
 
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
-use osa_control::SourceConfig;
+use osa_control::{SourceConfig, SystemCode};
 use osa_live::*;
-use osa_protocol::SampleFormat;
+use osa_protocol::{Announcement, SampleFormat};
 use osa_transport::StreamConfig;
 
 struct Tool {
@@ -134,6 +137,51 @@ fn stage(folder: &Path, network: u16, work: impl FnOnce(&Network)) {
     });
 }
 
+/// A computer that says it is there, and then answers nothing.
+struct Hall(Arc<AtomicBool>, Option<JoinHandle<()>>);
+
+impl Hall {
+    fn new(code: &str, network: u16) -> Self {
+        let key = SystemCode::parse(code).unwrap().key();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_broadcast(true).unwrap();
+        let SocketAddr::V4(address) = socket.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let announcement = Announcement {
+            device_id: random_id(),
+            key_tag: key.tag,
+            run_id: 1,
+            address,
+            asking: false,
+            leaving: false,
+            sources: 1,
+            sinks: 0,
+            revision: 1,
+            name: "Hall".into(),
+        };
+        let packet = announcement.encode(|content| key.sign(content)).unwrap();
+        let quit = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&quit);
+        let thread = std::thread::spawn(move || {
+            while !ended.load(Relaxed) {
+                socket
+                    .send_to(&packet, ("127.255.255.255", network))
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        Self(quit, Some(thread))
+    }
+}
+
+impl Drop for Hall {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+        self.1.take().unwrap().join().unwrap();
+    }
+}
+
 #[test]
 fn computers_are_paired_connected_and_disconnected() {
     let folder = std::env::temp_dir().join(format!("osa-tool-{:016x}", random_id()));
@@ -194,12 +242,37 @@ fn computers_are_paired_connected_and_disconnected() {
         desk.works(&["connect", "big stage", "desk/inputs"], "", &expected);
         let expected = ["Desk/inputs: closed, and will play Big Stage/console"];
         desk.works(&["list"], "", &expected);
+        // An address in the driver's settings wins, so nobody should think otherwise.
+        let settings = folder.join("desk").join("settings.txt");
+        std::fs::write(&settings, "from = 192.168.1.20").unwrap();
+        desk.works(&["list"], "", &["closed, and set by an address"]);
+        let disconnect = ["disconnect", "desk/inputs"];
+        desk.fails(&disconnect, "", "an address in that computer's settings");
+        // Its port counts too.
+        let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let text = format!("port = {}", port.local_addr().unwrap().port());
+        std::fs::write(&settings, text).unwrap();
+        desk.fails(&disconnect, "", "another program uses its port");
+        drop(port);
+        desk.works(&disconnect, "", &["Desk/inputs is disconnected"]);
+
+        // A firewall lets announcements through, but nothing that is sent to Hall.
+        let hall = Hall::new(&code, network);
+        let expected = "Hall was found, but does not answer";
+        desk.works(&["list"], "", &[expected]);
+        desk.works(&["check"], "", &["PROBLEM: Hall was found"]);
+        drop(hall);
 
         // A new code cuts this computer off from the others.
-        desk.works(&["pair", "--new"], "n\ny\n", &["If it is yours", "Saved"]);
+        desk.works(
+            &["pair", "--new"],
+            "n\ny\n",
+            &["audio between it", "If it is yours", "Saved"],
+        );
         let expected = ["Big Stage was found too, but it has another system code"];
         desk.works(&["list"], "", &expected);
-        desk.works(&["check"], "", &["Other computers found: none"]);
+        let expected = ["Other computers found: none", "another system code"];
+        desk.works(&["check"], "", &expected);
     });
     std::fs::remove_dir_all(folder).unwrap();
 }

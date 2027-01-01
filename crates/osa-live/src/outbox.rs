@@ -133,9 +133,12 @@ mod windows {
                 return Some(slot);
             }
             (self.busy.len() < MOST_PACKETS).then(|| {
-                // SAFETY: zero is a valid value for every field.
-                let slot = unsafe { Box::<Slot>::new_zeroed().assume_init() };
-                NonNull::from(Box::leak(slot))
+                let slot = Slot {
+                    // SAFETY: zero is a valid value for every field.
+                    state: unsafe { std::mem::zeroed() },
+                    bytes: [0; MAX_PACKET_LEN],
+                };
+                NonNull::from(Box::leak(Box::new(slot)))
             })
         }
 

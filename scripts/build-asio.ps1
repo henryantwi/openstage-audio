@@ -1,5 +1,6 @@
 # Builds osa-devices, osa-capture and osa-send with ASIO support, in target/asio. That
-# keeps them apart from programs built without it, which would replace them.
+# keeps them apart from programs built without it, which would replace them. The tool osa
+# goes there too, so that it makes this osa-send start with Windows, and not another.
 param(
     # Folder containing libclang.dll
     [Parameter(Mandatory)] [string] $LibClang,
@@ -31,7 +32,7 @@ foreach ($name in $settings.Keys) {
 }
 try {
     $buildProfile = if ($Release) { 'release' } else { 'dev' }
-    cargo build --profile $buildProfile -p osa-devices -p osa-capture -p osa-send --features asio --target-dir "$target/asio" --manifest-path "$PSScriptRoot/../Cargo.toml"
+    cargo build --profile $buildProfile -p osa-devices -p osa-capture -p osa-send -p osa --features osa-devices/asio,osa-capture/asio,osa-send/asio --target-dir "$target/asio" --manifest-path "$PSScriptRoot/../Cargo.toml"
     $code = $LASTEXITCODE
 } finally {
     foreach ($name in $previous.Keys) {
