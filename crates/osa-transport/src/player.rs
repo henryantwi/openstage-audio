@@ -107,6 +107,12 @@ impl Player {
         self.live.as_ref().map_or(1.0, |live| live.speed)
     }
 
+    /// Forgets the stream, so that another one can start at once.
+    pub fn forget(&mut self) {
+        self.live = None;
+        self.stats.playing.store(false, Relaxed);
+    }
+
     /// Stores a datagram that arrived at `arrival` seconds.
     pub fn receive(&mut self, datagram: &[u8], arrival: f64) {
         let packet = match MediaPacket::parse(datagram) {

@@ -6,9 +6,6 @@ use std::path::PathBuf;
 
 use osa_transport::{DEFAULT_PORT, MIX_PORT};
 
-/// Points to another settings file, mainly for tests.
-const OVERRIDE: &str = "OSA_SETTINGS";
-
 const TEMPLATE: &str = "\
 # OpenStage Audio settings. Save this file, then reopen the audio device in your DAW.
 # status.txt, in the same folder, shows how playback is going.
@@ -23,11 +20,16 @@ delay_ms = 100
 # UDP port to receive on.
 port = 47800
 
-# To accept audio from one computer only, remove the # and put its address here.
+# Which computers to hear, and who hears this one, is chosen with the program osa:
+# first \"osa pair\" on each computer, then \"osa connect\" on any of them.
+#
+# The next two lines are only for networks where the computers cannot find each
+# other. To use one, remove the # and put in the other computer's address.
+
+# Only play audio from this computer. This turns off \"osa connect\" for the inputs.
 # from = 192.168.1.20
 
-# To send outputs 1 and 2 to a computer that runs osa-listen, remove the # and put
-# its address here.
+# Always send outputs 1 and 2 to this computer, which runs osa-listen.
 # send_to = 192.168.1.30
 ";
 
@@ -115,11 +117,7 @@ impl Settings {
 }
 
 pub fn path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os(OVERRIDE) {
-        return Some(path.into());
-    }
-    let folder = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    Some(folder.join("OpenStage Audio").join("settings.txt"))
+    Some(osa_live::folder().ok()?.join("settings.txt"))
 }
 
 /// Opens the settings file in Notepad, creating it if needed.

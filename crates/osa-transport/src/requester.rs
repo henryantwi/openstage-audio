@@ -160,6 +160,12 @@ impl Requester {
         Arc::clone(&self.stats)
     }
 
+    /// Forgets the stream, so that another one can be followed at once.
+    pub fn forget(&mut self) {
+        self.stream = None;
+        self.missing.clear();
+    }
+
     /// Notes a datagram that arrived at `now`. Returns whether it belongs to the
     /// stream being followed, whose sender is the one to ask.
     pub fn receive(&mut self, datagram: &[u8], now: f64) -> bool {

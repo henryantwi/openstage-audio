@@ -15,7 +15,7 @@ use windows_sys::w;
 use crate::Shared;
 
 const WIDTH: i32 = 560;
-const HEIGHT: i32 = 250;
+const HEIGHT: i32 = 300;
 const REFRESH_MS: u32 = 100;
 
 /// The program has one window, and Windows calls its procedure without context.

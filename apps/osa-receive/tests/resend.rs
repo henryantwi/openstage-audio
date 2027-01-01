@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use osa_protocol::{MAX_PACKET_LEN, SampleFormat};
 use osa_test_signal::tone;
-use osa_transport::{StreamConfig, StreamSender, prioritise_thread};
+use osa_transport::{ResendQueue, StreamConfig, StreamSender, prioritise_thread};
 
 #[test]
 fn lost_packets_are_asked_for_and_strangers_do_not_matter() {
@@ -81,6 +81,7 @@ fn send(port: u16) {
             samples.collect()
         })
         .collect();
+    let mut asked = ResendQueue::default();
     let mut request = [0; MAX_PACKET_LEN];
     prioritise_thread();
     let started = Instant::now();
@@ -96,8 +97,8 @@ fn send(port: u16) {
         });
         sent.unwrap();
         while let Ok((length, _)) = socket.recv_from(&mut request) {
-            assert!(stream.request(&request[..length]));
+            assert!(stream.request(&mut asked, &request[..length]));
         }
-        stream.resend(transmit);
+        stream.resend(&mut asked, transmit);
     }
 }

@@ -17,8 +17,29 @@ const MAX_CREDIT: f64 = 2000.0;
 struct Slot {
     sequence: u32,
     length: usize,
-    queued: bool,
     bytes: [u8; MAX_PACKET_LEN],
+}
+
+/// What one receiver has asked for. Each receiver has its own, so that one with a
+/// bad network takes nothing away from the others.
+pub struct ResendQueue {
+    queue: VecDeque<u32>,
+    /// The sequence number that waits in the queue, for each place in the history.
+    queued: Vec<Option<u32>>,
+    credit: f64,
+    /// How many packets had been stored when the credit was last counted.
+    counted: u64,
+}
+
+impl Default for ResendQueue {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::with_capacity(HISTORY),
+            queued: vec![None; HISTORY],
+            credit: MAX_CREDIT,
+            counted: 0,
+        }
+    }
 }
 
 pub struct Resender {
@@ -26,9 +47,7 @@ pub struct Resender {
     history: Vec<Slot>,
     /// The next sequence number to be stored.
     next: u32,
-    stored: usize,
-    queue: VecDeque<u32>,
-    credit: f64,
+    stored: u64,
 }
 
 impl Resender {
@@ -36,7 +55,6 @@ impl Resender {
         let empty = || Slot {
             sequence: 0,
             length: 0,
-            queued: false,
             bytes: [0; MAX_PACKET_LEN],
         };
         Self {
@@ -44,8 +62,6 @@ impl Resender {
             history: std::iter::repeat_with(empty).take(HISTORY).collect(),
             next: 0,
             stored: 0,
-            queue: VecDeque::with_capacity(HISTORY),
-            credit: MAX_CREDIT,
         }
     }
 
@@ -55,16 +71,14 @@ impl Resender {
         let slot = &mut self.history[sequence as usize % HISTORY];
         slot.sequence = sequence;
         slot.length = packet.len();
-        slot.queued = false;
         slot.bytes[..packet.len()].copy_from_slice(packet);
         self.next = sequence.wrapping_add(1);
-        self.stored = (self.stored + 1).min(HISTORY);
-        self.credit = (self.credit + CREDIT_PER_PACKET).min(MAX_CREDIT);
+        self.stored += 1;
     }
 
     /// Queues the packets a receiver asks for. Returns false if the datagram is
     /// not a valid request for this stream.
-    pub fn request(&mut self, datagram: &[u8]) -> bool {
+    pub fn request(&self, receiver: &mut ResendQueue, datagram: &[u8]) -> bool {
         let Ok(request) = ResendRequest::parse(datagram) else {
             return false;
         };
@@ -75,37 +89,49 @@ impl Resender {
             for n in 0..range.count.into() {
                 let sequence = range.first.wrapping_add(n);
                 let age = self.next.wrapping_sub(sequence);
-                let slot = &mut self.history[sequence as usize % HISTORY];
-                if (1..=self.stored as u32).contains(&age) && !slot.queued {
-                    slot.queued = true;
-                    self.queue.push_back(sequence);
+                let queued = &mut receiver.queued[sequence as usize % HISTORY];
+                let kept = self.stored.min(HISTORY as u64) as u32;
+                if (1..=kept).contains(&age) && *queued != Some(sequence) {
+                    *queued = Some(sequence);
+                    receiver.queue.push_back(sequence);
                 }
             }
         }
         true
     }
 
-    /// Sends up to `limit` packets that were asked for. Returns how many.
-    pub fn resend(&mut self, limit: usize, mut send: impl FnMut(&[u8])) -> usize {
+    /// Sends up to `limit` packets that a receiver asked for. Returns how many.
+    pub fn resend(
+        &mut self,
+        receiver: &mut ResendQueue,
+        limit: usize,
+        mut send: impl FnMut(&[u8]),
+    ) -> usize {
+        let fresh = (self.stored - receiver.counted) as f64;
+        receiver.credit = (receiver.credit + fresh * CREDIT_PER_PACKET).min(MAX_CREDIT);
+        receiver.counted = self.stored;
         let mut sent = 0;
         while sent < limit {
-            let Some(sequence) = self.queue.pop_front() else {
+            let Some(sequence) = receiver.queue.pop_front() else {
                 break;
             };
-            let slot = &mut self.history[sequence as usize % HISTORY];
-            if slot.sequence != sequence || !slot.queued {
+            let place = sequence as usize % HISTORY;
+            if receiver.queued[place] != Some(sequence) {
+                continue; // a newer packet took its place while it waited
+            }
+            receiver.queued[place] = None;
+            let slot = &mut self.history[place];
+            if slot.sequence != sequence {
                 continue; // overwritten while it waited
             }
-            slot.queued = false;
-            if self.credit < 1.0 {
+            if receiver.credit < 1.0 {
                 // Forget the rest too. Receivers ask again for what they still
                 // need, which is better than sending what is out of date.
-                for sequence in self.queue.drain(..) {
-                    self.history[sequence as usize % HISTORY].queued = false;
-                }
+                receiver.queue.clear();
+                receiver.queued.fill(None);
                 break;
             }
-            self.credit -= 1.0;
+            receiver.credit -= 1.0;
             mark_resent(&mut slot.bytes[..slot.length]);
             send(&slot.bytes[..slot.length]);
             sent += 1;

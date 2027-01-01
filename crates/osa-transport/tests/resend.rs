@@ -103,6 +103,7 @@ fn run(sim: Simulation) -> Result {
         .collect();
     let mut packetizer = Packetizer::new(config);
     let mut resender = Resender::new(&config);
+    let mut asked = ResendQueue::default();
     let mut requester = Requester::for_player(sim.delay - sim.block as f64 / RATE, 48_000);
     let mut player = Player::new(CHANNELS, RATE as u32, sim.delay);
     let mut random = Random(sim.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -129,7 +130,7 @@ fn run(sim: Simulation) -> Result {
             .is_some_and(|Reverse((t, ..)): &Reverse<(u64, u64, Vec<u8>)>| *t <= nanoseconds(now))
         {
             let Reverse((_, _, request)) = requests.pop().unwrap();
-            assert!(resender.request(&request));
+            assert!(resender.request(&mut asked, &request));
         }
         let mut travel = |packet: &[u8]| {
             count += 1;
@@ -153,7 +154,7 @@ fn run(sim: Simulation) -> Result {
                 resender.store(sequence, &packet);
             })
             .unwrap();
-        resent += resender.resend(GROUPS as usize * 3 / 2, &mut travel) as u64;
+        resent += resender.resend(&mut asked, GROUPS as usize * 3 / 2, &mut travel) as u64;
 
         // Everything that happens at the receiver before the next block.
         let end = now + 0.001;
@@ -470,6 +471,7 @@ fn a_receiver_still_asks_after_the_sender_pauses() {
         format: SampleFormat::Int24,
     };
     let mut sender = StreamSender::new(config);
+    let mut asked = ResendQueue::default();
     let mut receiver = StreamReceiver::new();
     let mut requester = Requester::for_receiver();
     let epoch = std::time::Instant::now();
@@ -488,9 +490,9 @@ fn a_receiver_still_asks_after_the_sender_pauses() {
         });
         fresh.unwrap();
         for request in requests.drain(..) {
-            assert!(sender.request(&request));
+            assert!(sender.request(&mut asked, &request));
         }
-        sender.resend(|p| arrived.push(p.to_vec()));
+        sender.resend(&mut asked, |p| arrived.push(p.to_vec()));
         for packet in arrived {
             let time = epoch + std::time::Duration::from_secs_f64(now);
             receiver.handle(&packet, time, |audio| {
@@ -627,9 +629,9 @@ fn only_valid_requests_for_recent_packets_are_answered() {
         out[..length].to_vec()
     };
     let request = |ranges: &[(u32, u16)]| request_from(5, 6, 7, ranges);
-    let answers = |resender: &mut Resender, limit| {
+    let answers = |resender: &mut Resender, asked: &mut ResendQueue, limit| {
         let mut found = Vec::new();
-        resender.resend(limit, |bytes| {
+        resender.resend(asked, limit, |bytes| {
             let header = MediaPacket::parse(bytes).unwrap().header;
             assert!(header.resent);
             found.push(header.sequence);
@@ -638,8 +640,13 @@ fn only_valid_requests_for_recent_packets_are_answered() {
     };
     let mut packetizer = Packetizer::new(config);
     let mut resender = Resender::new(&config);
-    assert!(resender.request(&request(&[(0, 10)])));
-    assert_eq!(answers(&mut resender, 99), [], "nothing was sent yet");
+    let mut asked = ResendQueue::default();
+    assert!(resender.request(&mut asked, &request(&[(0, 10)])));
+    assert_eq!(
+        answers(&mut resender, &mut asked, 99),
+        [],
+        "nothing was sent yet"
+    );
     let mut sequence = 0;
     let mut send = |resender: &mut Resender, count| {
         for _ in 0..count {
@@ -653,27 +660,31 @@ fn only_valid_requests_for_recent_packets_are_answered() {
 
     for (device, session, stream) in [(99, 6, 7), (5, 99, 7), (5, 6, 99)] {
         let wrong = request_from(device, session, stream, &[(9990, 1)]);
-        assert!(!resender.request(&wrong));
+        assert!(!resender.request(&mut asked, &wrong));
     }
-    assert!(!resender.request(b"junk"));
-    assert_eq!(answers(&mut resender, 99), []);
+    assert!(!resender.request(&mut asked, b"junk"));
+    assert_eq!(answers(&mut resender, &mut asked, 99), []);
     // 1808 is the oldest one kept, and 9999 the newest. Repeats count once.
     let wanted = request(&[(9998, 9), (1806, 3), (9998, 1), (u32::MAX, 2)]);
-    assert!(resender.request(&wanted));
-    assert_eq!(answers(&mut resender, 2), [9998, 9999]);
-    assert_eq!(answers(&mut resender, 2), [1808]);
+    assert!(resender.request(&mut asked, &wanted));
+    assert_eq!(answers(&mut resender, &mut asked, 2), [9998, 9999]);
+    assert_eq!(answers(&mut resender, &mut asked, 2), [1808]);
 
     // However much is asked for, resending stops when the credit is spent...
     for _ in 0..3 {
-        assert!(resender.request(&request(&[(1808, 4096)])));
-        answers(&mut resender, usize::MAX);
+        assert!(resender.request(&mut asked, &request(&[(1808, 4096)])));
+        answers(&mut resender, &mut asked, usize::MAX);
     }
-    assert!(resender.request(&request(&[(8000, 100)])));
-    assert_eq!(answers(&mut resender, 99), []);
+    assert!(resender.request(&mut asked, &request(&[(8000, 100)])));
+    assert_eq!(answers(&mut resender, &mut asked, 99), []);
+    // ...for that receiver only...
+    let mut other = ResendQueue::default();
+    assert!(resender.request(&mut other, &request(&[(8000, 100)])));
+    assert_eq!(answers(&mut resender, &mut other, 99).len(), 99);
     // ...and each new packet earns a quarter of one back.
     send(&mut resender, 40);
-    assert!(resender.request(&request(&[(8000, 100)])));
-    assert_eq!(answers(&mut resender, 99).len(), 10);
+    assert!(resender.request(&mut asked, &request(&[(8000, 100)])));
+    assert_eq!(answers(&mut resender, &mut asked, 99).len(), 10);
 }
 
 #[test]
@@ -727,6 +738,7 @@ fn small_streams_are_repaired_quickly_too() {
         frames_per_packet: 48,
         format: SampleFormat::Int24,
     });
+    let mut asked = ResendQueue::default();
     for _ in 0..40 {
         sender.send_block(&[0; 96], |_| {}).unwrap();
     }
@@ -736,8 +748,9 @@ fn small_streams_are_repaired_quickly_too() {
     };
     let mut request = [0; 1452];
     let length = ResendRequest::encode(1, 1, 0, &[range], &mut request).unwrap();
-    assert!(sender.request(&request[..length]));
+    assert!(sender.request(&mut asked, &request[..length]));
     // One millisecond each. This leaves most of the delay for a second try.
-    let blocks = std::iter::repeat_with(|| sender.resend(|_| {})).take_while(|&n| n > 0);
+    let blocks =
+        std::iter::repeat_with(|| sender.resend(&mut asked, |_| {})).take_while(|&n| n > 0);
     assert_eq!(blocks.collect::<Vec<_>>(), [4; 10]);
 }

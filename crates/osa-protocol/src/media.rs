@@ -76,6 +76,12 @@ pub enum ParseError {
     AudioLength,
     /// A resend request asks for nothing, for too much, or is cut short.
     Ranges,
+    /// A name is too long, or is not plain text.
+    Name,
+    /// An unknown kind of control message.
+    Message(u16),
+    /// A control message is cut short or contains impossible values.
+    Body,
 }
 
 impl fmt::Display for ParseError {
@@ -93,6 +99,9 @@ impl fmt::Display for ParseError {
             Self::Timestamp => write!(f, "timestamp is out of range"),
             Self::AudioLength => write!(f, "audio does not match the header"),
             Self::Ranges => write!(f, "invalid list of packets to resend"),
+            Self::Name => write!(f, "invalid name"),
+            Self::Message(kind) => write!(f, "unsupported control message {kind}"),
+            Self::Body => write!(f, "invalid control message"),
         }
     }
 }

@@ -14,7 +14,7 @@ use osa_asio::abi::*;
 use osa_asio::{CLSID, DRIVER_NAME};
 use osa_protocol::{MediaPacket, ResendRequest, SampleFormat, SequenceRange};
 use osa_test_signal::tone;
-use osa_transport::{StreamConfig, StreamSender, prioritise_thread};
+use osa_transport::{ResendQueue, StreamConfig, StreamSender, prioritise_thread};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::core::GUID;
 
@@ -93,8 +93,13 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 fn exclusive(settings: &str) -> MutexGuard<'static, ()> {
     let guard = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     std::fs::write(settings_file(), settings).unwrap();
-    // SAFETY: the driver only reads this while a test holds the lock.
-    unsafe { std::env::set_var("OSA_SETTINGS", settings_file()) };
+    let folder = settings_file().parent().unwrap().to_owned();
+    // SAFETY: the driver only reads these while a test holds the lock.
+    unsafe {
+        std::env::set_var("OSA_FOLDER", folder);
+        // Leaves the real network alone.
+        std::env::set_var("OSA_TEST_NETWORK", free_port().to_string());
+    }
     guard
 }
 
@@ -362,6 +367,7 @@ fn send_tones(port: u16, ppm: f64, lossy: Range<u32>, quit: &AtomicBool) {
         frames_per_packet: 48,
         format: SampleFormat::Int32,
     });
+    let mut asked = ResendQueue::default();
     let mut request = [0; 1452];
     let blocks: Vec<Vec<i32>> = (0..10)
         .map(|n| {
@@ -387,9 +393,9 @@ fn send_tones(port: u16, ppm: f64, lossy: Range<u32>, quit: &AtomicBool) {
             })
             .unwrap();
         while let Ok((length, _)) = socket.recv_from(&mut request) {
-            assert!(stream.request(&request[..length]));
+            assert!(stream.request(&mut asked, &request[..length]));
         }
-        stream.resend(send);
+        stream.resend(&mut asked, send);
     }
 }
 
@@ -442,8 +448,10 @@ fn play_live(seconds: u64, ppm: f64, lossy: bool, channels: &[usize]) {
     std::thread::scope(|scope| {
         if lossy {
             scope.spawn(|| send_junk(port, &quit));
-            std::thread::sleep(Duration::from_millis(50));
         }
+        // It lets audio in once it has looked for a system code. Joining in the
+        // middle of a block would leave a gap of a millisecond at the start.
+        std::thread::sleep(Duration::from_millis(50));
         scope.spawn(|| send_tones(port, ppm, 1000..end, &quit));
         std::thread::sleep(Duration::from_secs(seconds));
         assert_eq!(call!(driver, stop), ASE_OK);

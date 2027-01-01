@@ -1,0 +1,13 @@
+[package]
+name = "osa-control"
+description = "Decides how OSA programs find each other and connect, without doing any I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hmac = "0.13"
+osa-protocol = { path = "../osa-protocol" }
+sha2 = "0.11"

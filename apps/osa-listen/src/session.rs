@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, ErrorKind, StreamConfig};
-use osa_live::{ReceiveConfig, ReceiveStats, Receiver, decibels, local_address};
+use osa_live::{
+    Computer, ListenConfig, Network, NetworkConfig, ReceiveStats, SinkSetup, decibels,
+    local_address,
+};
 
 use crate::output::{Meter, Output};
 use crate::resample::CHANNELS;
@@ -24,11 +27,40 @@ const LOOK_EVERY: Duration = Duration::from_millis(200);
 const QUIETEST_DB: f32 = -60.0;
 const BAR_WIDTH: usize = 30;
 
+/// Tells this program from the other destinations of this computer.
+const SINK_ID: u16 = 1;
+
 /// Plays until `ended` says so. Problems are shown, and then it tries again.
 pub fn play(options: &Options, shared: &Shared, ended: &impl Fn() -> bool) {
+    let config = || NetworkConfig {
+        port: options.port,
+        sink: Some(SinkSetup {
+            sink_id: SINK_ID,
+            channels: CHANNELS as u16,
+            from: options.from,
+        }),
+        source: None,
+    };
+    // It outlives the sound card, so that the connection does too.
+    let start = || Ok(Network::start(config())?);
+    let Some(network) = keep_trying(shared, ended, start) else {
+        return;
+    };
+    keep_trying(shared, ended, || {
+        play_once(options, shared, &network, ended)
+    });
+}
+
+/// Returns None if it ended before it worked.
+fn keep_trying<T>(
+    shared: &Shared,
+    ended: &impl Fn() -> bool,
+    work: impl Fn() -> Result<T>,
+) -> Option<T> {
     while !ended() {
-        let Err(problem) = play_once(options, shared, ended) else {
-            return;
+        let problem = match work() {
+            Ok(result) => return Some(result),
+            Err(problem) => problem,
         };
         println!("{problem}");
         shared.show(format!("{problem}\n\nTrying again every few seconds."));
@@ -37,6 +69,7 @@ pub fn play(options: &Options, shared: &Shared, ended: &impl Fn() -> bool) {
             std::thread::sleep(LOOK_EVERY);
         }
     }
+    None
 }
 
 fn find_device(name: Option<&str>) -> Result<Device> {
@@ -57,21 +90,24 @@ fn find_device(name: Option<&str>) -> Result<Device> {
     Err(format!("No output has \"{wanted}\" in its name. Outputs found:\n{names}").into())
 }
 
-fn play_once(options: &Options, shared: &Shared, ended: &impl Fn() -> bool) -> Result<()> {
-    let (receiver, feed) = Receiver::start(ReceiveConfig {
-        port: options.port,
-        from: options.from,
-        channels: CHANNELS,
-        sample_rate: SAMPLE_RATE,
-        delay: options.delay,
-        block: BLOCK,
-    })?;
+fn play_once(
+    options: &Options,
+    shared: &Shared,
+    network: &Network,
+    ended: &impl Fn() -> bool,
+) -> Result<()> {
     let device = find_device(options.device.as_deref())?;
     let name = device.description()?.name().to_owned();
 
     let meter = Arc::new(Meter::default());
     let glitches = Arc::new(AtomicU64::new(0));
     let fatal = Arc::new(OnceLock::new());
+    let (feed, stats) = network.port().listen(ListenConfig {
+        channels: CHANNELS,
+        sample_rate: SAMPLE_RATE,
+        delay: options.delay,
+        block: BLOCK,
+    });
     let mut output = Output::new(feed, Arc::clone(&meter));
     let (glitch_count, failure) = (Arc::clone(&glitches), Arc::clone(&fatal));
     let stream = device.build_output_stream(
@@ -111,9 +147,9 @@ fn play_once(options: &Options, shared: &Shared, ended: &impl Fn() -> bool) -> R
             break Err(format!("The sound output \"{name}\" stopped.").into());
         }
         let levels = meter.take_peaks();
-        shared.show(describe(options, receiver.stats(), levels, &name));
+        shared.show(describe(options, network, &stats, levels, &name));
     };
-    report(receiver.stats(), glitches.load(Relaxed));
+    report(&stats, glitches.load(Relaxed));
     result
 }
 
@@ -124,25 +160,44 @@ fn bar(peak: f32) -> String {
     "\u{2588}".repeat(filled) + &"\u{2591}".repeat(BAR_WIDTH - filled)
 }
 
+fn capitalised(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().map(|first| first.to_ascii_uppercase());
+    first.into_iter().chain(letters).collect()
+}
+
 fn milliseconds(frames: u64) -> f64 {
     frames as f64 * 1000.0 / f64::from(SAMPLE_RATE)
 }
 
 fn describe(
     options: &Options,
+    network: &Network,
     stats: &ReceiveStats,
     levels: [f32; CHANNELS],
     device: &str,
 ) -> String {
     let mut text = String::new();
+    let status = network.status();
     let sender = stats.sender().map(|sender| sender.ip());
     // Writing to a string cannot fail.
-    let _ = match sender {
-        Some(sender) if stats.player.playing.load(Relaxed) => {
-            writeln!(text, "Playing the mix from {sender}")
-        }
-        _ => writeln!(text, "Waiting for the mix"),
+    let _ = match (sender, status.source().filter(|_| status.has_key)) {
+        (Some(sender), source) if stats.player.playing.load(Relaxed) => match source {
+            Some(source) => writeln!(text, "Playing {source} ({sender})"),
+            None => writeln!(text, "Playing the mix from {sender}"),
+        },
+        _ => match options.from {
+            Some(from) => writeln!(text, "Waiting for the mix from {from}"),
+            None => writeln!(text, "{}", capitalised(&status.explain())),
+        },
     };
+    if let Some(stray) = network.port().stray() {
+        let _ = writeln!(
+            text,
+            "Ignoring {}, which is not connected to this",
+            stray.ip()
+        );
+    }
     let _ = writeln!(text);
     for (side, peak) in ["Left ", "Right"].iter().zip(levels) {
         let _ = writeln!(text, "{side} {} {:>4} dB", bar(peak), decibels(peak));
@@ -155,12 +210,13 @@ fn describe(
         Some(address) => format!("{address}{port}"),
         None => "no network".to_owned(),
     };
+    let name = Computer::load().map_or_else(|_| "?".into(), |computer| computer.name);
     let _ = write!(
         text,
         "\nSilence from missing audio: {:.0} ms\n\
          Lost packets repaired:      {}\n\
          Playing on:                 {device}\n\
-         This computer's address:    {address}",
+         This computer:              {name} ({address})",
         milliseconds(stats.player.silent_frames.load(Relaxed)),
         stats.requests.recovered.load(Relaxed),
     );

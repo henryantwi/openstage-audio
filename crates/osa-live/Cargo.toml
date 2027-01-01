@@ -10,11 +10,23 @@ publish.workspace = true
 [dependencies]
 # The same sample types that CPAL uses.
 dasp_sample = "0.11"
+getrandom = "0.4"
+osa-control = { path = "../osa-control" }
 osa-protocol = { path = "../osa-protocol" }
 osa-recorder = { path = "../osa-recorder" }
 osa-transport = { path = "../osa-transport" }
 rtrb = "0.4"
-socket2 = "0.6"
+# `all` is for keeping other programs off our ports.
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
+] }
 
 [dev-dependencies]
 osa-test-signal = { path = "../osa-test-signal" }

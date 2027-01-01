@@ -3,18 +3,27 @@
 //! Real-time callbacks only touch lock-free queues here. The network has threads of
 //! its own, so it can never hold up an audio device.
 
+mod adapters;
+mod desk;
 mod ids;
+mod network;
 mod paced;
+mod port;
 mod queue;
-mod receive;
+mod secret;
 mod send;
+mod store;
 
-pub use ids::{device_id, local_address, random_id};
+pub use adapters::{adapters, discovery_port};
+pub use desk::Desk;
+pub use ids::{device_id, local_address, random_id, session_id};
+pub use network::{Network, NetworkConfig, SinkSetup, Watcher};
 pub use osa_recorder::Stats;
 pub use paced::Paced;
+pub use port::{Feed, ListenConfig, Port, ReceiveStats};
 pub use queue::{Piece, QueueReader, QueueWriter, queue};
-pub use receive::{Feed, ReceiveConfig, ReceiveStats, Receiver};
-pub use send::{Job, SendStats, Source, Totals, open_socket, send};
+pub use send::{Job, SendStats, Source, Targets, Totals, send};
+pub use store::{Computer, folder, load_code, load_connection, save_code, save_connection};
 
 /// A peak level in dB below full scale, for people to read.
 pub fn decibels(peak: f32) -> String {

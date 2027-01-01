@@ -18,10 +18,14 @@ pub use player::{Player, PlayerStats};
 pub use priority::{prioritise_thread, stay_awake};
 pub use receiver::{Outcome, Report, StreamReceiver};
 pub use requester::{Requester, RequesterStats};
-pub use resender::Resender;
+pub use resender::{ResendQueue, Resender};
 pub use sender::StreamSender;
 
 /// The UDP port OSA uses unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_800;
 /// The UDP port for a DAW's mix. It differs, so that one computer can receive both.
 pub const MIX_PORT: u16 = 47_801;
+/// The UDP port of a program that sends from a captured device.
+pub const SEND_PORT: u16 = 47_802;
+/// The UDP port on which all OSA programs announce themselves.
+pub const DISCOVERY_PORT: u16 = 47_803;

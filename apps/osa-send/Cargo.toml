@@ -13,11 +13,15 @@ asio = ["osa-input/asio"]
 [dependencies]
 cpal = "0.18.2"
 ctrlc = "3.5"
+osa-control = { path = "../../crates/osa-control" }
 osa-input = { path = "../../crates/osa-input" }
 osa-live = { path = "../../crates/osa-live" }
 osa-protocol = { path = "../../crates/osa-protocol" }
 osa-test-signal = { path = "../../crates/osa-test-signal" }
 osa-transport = { path = "../../crates/osa-transport" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 socket2 = "0.6"

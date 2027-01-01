@@ -1,0 +1,18 @@
+[package]
+name = "osa"
+description = "Connects the computers of an OpenStage Audio system"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+osa-control = { path = "../../crates/osa-control" }
+osa-live = { path = "../../crates/osa-live" }
+osa-protocol = { path = "../../crates/osa-protocol" }
+osa-transport = { path = "../../crates/osa-transport" }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+

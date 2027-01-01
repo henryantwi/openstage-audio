@@ -29,6 +29,7 @@ const TITLE: &str = "OpenStage Audio - Mix";
 
 const USAGE: &str = "\
 Plays the mix that the OpenStage Audio driver sends from another computer.
+To choose the computer, run \"osa connect\" on this one or any other.
 In OBS, add an \"Application Audio Capture\" source and choose this program.
 
 Usage: osa-listen [options]
@@ -37,7 +38,8 @@ Usage: osa-listen [options]
                     (default: the system's default output)
   --delay <ms>      How long to hold audio before playing it, 20 to 500.
                     Raise it if there are gaps (default: 200)
-  --from <address>  Only accept audio from this computer
+  --from <address>  Only play audio from this address, and ignore \"osa connect\".
+                    For networks where the computers cannot find each other
   --port <n>        UDP port to listen on (default: 47801)
   --seconds <n>     Stop after this long (default: until the window is closed)";
 

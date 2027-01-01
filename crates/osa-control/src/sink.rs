@@ -1,0 +1,408 @@
+//! What a program wants to hear, and how it gets it.
+
+use std::net::SocketAddrV4;
+
+use osa_protocol::{Envelope, Grant, Message, Outcome, SinkStatus, StreamRef};
+
+use crate::call::{Call, Greeting};
+use crate::code::Key;
+use crate::peers::{Adapter, Peers};
+use crate::{Action, Gate, Random};
+
+/// How often to ask for more time, give or take 10%.
+const RENEW_EVERY: f64 = 2.0;
+/// Without an answer for this long, start over. Audio keeps playing meanwhile.
+const STALE_AFTER: f64 = 5.0;
+/// Time until each repetition of an unanswered first request.
+const ASKS: [f64; 7] = [0.1, 0.2, 0.4, 0.5, 0.5, 0.5, 0.5];
+/// After a no, ask again after this long.
+const REFUSED_PAUSE: f64 = 3.0;
+/// Least time between requests because unknown audio arrives.
+const URGENT_GAP: f64 = 0.2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SinkConfig {
+    pub sink_id: u16,
+    pub channels: u16,
+    /// The settings file decides what it plays.
+    pub manual: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wanted {
+    pub stream: StreamRef,
+    /// The computer's name when it was last known.
+    pub name: String,
+    /// Where it was last found.
+    pub address: Option<SocketAddrV4>,
+}
+
+/// A destination's connection, as it is saved to disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Connection {
+    /// Counts the changes that people made.
+    pub revision: u32,
+    pub wanted: Option<Wanted>,
+}
+
+/// What a destination is doing, for people.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SinkView {
+    pub status: SinkStatus,
+    pub reason: Option<Outcome>,
+    pub wanted: Option<Wanted>,
+    /// Where the audio comes from.
+    pub address: Option<SocketAddrV4>,
+}
+
+/// A connection that the source agreed to.
+struct Active {
+    call: Call,
+    stream: StreamRef,
+    session_id: u32,
+    running: bool,
+    run_id: u32,
+    last_grant: f64,
+    last_lease: f64,
+    next_lease: f64,
+    stale: bool,
+}
+
+enum Step {
+    Greeting(Greeting),
+    Asking { call: Call, asks: usize, next: f64 },
+}
+
+struct Attempt {
+    stream: StreamRef,
+    step: Step,
+}
+
+pub(crate) struct Sink {
+    pub config: SinkConfig,
+    pub connection: Connection,
+    active: Option<Active>,
+    attempt: Option<Attempt>,
+    refused: Option<(Outcome, f64)>,
+}
+
+/// What a sink needs from the rest of the program.
+pub(crate) struct Context<'a> {
+    pub now: f64,
+    pub me: u64,
+    pub run_id: u32,
+    pub key: &'a Key,
+    pub peers: &'a Peers,
+    pub adapters: &'a [Adapter],
+    pub random: &'a mut Random,
+    pub out: &'a mut Vec<Action>,
+}
+
+impl Context<'_> {
+    fn send(&mut self, call: &mut Call, message: &Message) {
+        if let Some(packet) = call.packet(self.key, message) {
+            let to = call.address;
+            self.out.push(Action::Send { to, packet });
+        }
+    }
+
+    fn jitter(&mut self, seconds: f64) -> f64 {
+        seconds * (0.9 + 0.2 * ((self.random)() % 1000) as f64 / 1000.0)
+    }
+}
+
+impl Sink {
+    pub fn new(config: SinkConfig) -> Self {
+        Self {
+            config,
+            connection: Connection::default(),
+            active: None,
+            attempt: None,
+            refused: None,
+        }
+    }
+
+    fn wanted(&self) -> Option<StreamRef> {
+        self.connection.wanted.as_ref().map(|wanted| wanted.stream)
+    }
+
+    fn lease(&self, stream: StreamRef, run_id: u32) -> Message {
+        Message::Lease {
+            stream_id: stream.stream_id,
+            sink_id: self.config.sink_id,
+            run_id,
+        }
+    }
+
+    /// Tells the source to stop, if that gets through. Otherwise the lease ends.
+    pub fn hang_up(&mut self, context: &mut Context<'_>) {
+        if let Some(mut active) = self.active.take() {
+            let release = Message::Release {
+                stream_id: active.stream.stream_id,
+                sink_id: self.config.sink_id,
+            };
+            context.send(&mut active.call, &release);
+        }
+        self.attempt = None;
+    }
+
+    /// Drops everything without telling anyone, because the key is gone.
+    pub fn drop_connection(&mut self) {
+        (self.active, self.attempt, self.refused) = (None, None, None);
+    }
+
+    /// Changes what to play. What plays now goes on until the new audio is there.
+    pub fn connect(&mut self, connection: Connection, context: &mut Context<'_>) {
+        self.connection = connection;
+        self.refused = None;
+        self.attempt = None;
+        if self.connection.wanted.is_none() {
+            self.hang_up(context);
+            context.out.push(Action::Gate(Gate::Closed));
+        }
+    }
+
+    /// This computer's addresses changed, so the source cannot answer any more.
+    pub fn moved(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.stale = true;
+        }
+        self.attempt = None;
+    }
+
+    /// A program announced something new.
+    pub fn heard_news(&mut self, device_id: u64, port: u16, run_id: u32, now: f64) {
+        if let Some(active) = &mut self.active
+            && active.stream.device_id == device_id
+            && active.call.address.port() == port
+            && active.run_id != run_id
+        {
+            active.stale = true; // it was restarted
+        }
+        if let Some(Attempt { stream, step }) = &mut self.attempt
+            && stream.device_id == device_id
+            && let Step::Greeting(greeting) = step
+        {
+            greeting.hurry(now);
+        }
+    }
+
+    /// A program said goodbye. It may come back at another address, so look for it
+    /// right away. Until then, whatever still arrives goes on playing.
+    pub fn heard_goodbye(&mut self, device_id: u64, port: u16) {
+        if let Some(active) = &mut self.active
+            && active.stream.device_id == device_id
+            && active.call.address.port() == port
+        {
+            active.stale = true;
+        }
+    }
+
+    /// Audio arrives from the right place, but from an unknown session.
+    pub fn unknown_session(&mut self, now: f64) {
+        if let Some(active) = &mut self.active
+            && now - active.last_lease >= URGENT_GAP
+        {
+            active.next_lease = active.next_lease.min(now);
+        }
+    }
+
+    pub fn poll(&mut self, context: &mut Context<'_>) {
+        let now = context.now;
+        if self.config.manual {
+            return;
+        }
+        let message = |stream| self.lease(stream, context.run_id);
+        let renewal = self.active.as_ref().map(|active| message(active.stream));
+        if let (Some(active), Some(renewal)) = (&mut self.active, renewal)
+            && now >= active.next_lease
+        {
+            context.send(&mut active.call, &renewal);
+            active.last_lease = now;
+            active.next_lease = now + context.jitter(RENEW_EVERY);
+        }
+
+        let Some(wanted) = self.wanted() else {
+            self.attempt = None;
+            return;
+        };
+        let healthy = self.active.as_ref().is_some_and(|active| {
+            active.stream == wanted && !active.stale && now - active.last_grant < STALE_AFTER
+        });
+        if healthy || self.refused.is_some_and(|(_, until)| now < until) {
+            self.attempt = None;
+            return;
+        }
+        if self.attempt.as_ref().is_none_or(|a| a.stream != wanted) {
+            let nonce = (context.random)();
+            self.attempt = Some(Attempt {
+                stream: wanted,
+                step: Step::Greeting(Greeting::new(wanted.device_id, nonce, now)),
+            });
+        }
+        let lease = self.lease(wanted, context.run_id);
+        let Some(Attempt { step, .. }) = &mut self.attempt else {
+            return;
+        };
+        match step {
+            Step::Greeting(greeting) => {
+                let mut addresses = context.peers.addresses_of(wanted, context.adapters);
+                let saved = self.connection.wanted.as_ref().and_then(|w| w.address);
+                addresses.extend(saved.filter(|saved| !addresses.contains(saved)));
+                let hello = greeting.poll(now, &addresses, context.key, context.me);
+                if let Some((to, packet)) = hello {
+                    context.out.push(Action::Send { to, packet });
+                }
+            }
+            Step::Asking { call, asks, next } if now >= *next => match ASKS.get(*asks) {
+                Some(wait) => {
+                    context.send(call, &lease);
+                    *asks += 1;
+                    *next = now + wait;
+                }
+                None => self.attempt = None, // start over
+            },
+            Step::Asking { .. } => {}
+        }
+    }
+
+    /// Takes a Welcome. Returns whether it was for this sink.
+    pub fn welcome(
+        &mut self,
+        envelope: &Envelope,
+        from: SocketAddrV4,
+        context: &mut Context<'_>,
+    ) -> bool {
+        let Some(attempt) = &mut self.attempt else {
+            return false;
+        };
+        let Step::Greeting(greeting) = &attempt.step else {
+            return false;
+        };
+        let Some(call) = greeting.welcome(envelope, from, context.me) else {
+            return false;
+        };
+        attempt.step = Step::Asking {
+            call,
+            asks: 0,
+            next: context.now,
+        };
+        self.poll(context);
+        true
+    }
+
+    /// Takes a Grant. Returns whether the connection should be saved again, because
+    /// the source was found at another address.
+    pub fn grant(
+        &mut self,
+        envelope: &Envelope,
+        from: SocketAddrV4,
+        grant: &Grant,
+        context: &mut Context<'_>,
+    ) -> bool {
+        let now = context.now;
+        if grant.sink_id != self.config.sink_id {
+            return false;
+        }
+        if let Some(active) = &mut self.active
+            && active.stream.stream_id == grant.stream_id
+            && active.call.accept(envelope, from)
+        {
+            if grant.outcome != Outcome::Ok {
+                // The lease had run out, and the source cannot start a new one.
+                self.active = None;
+                self.refused = Some((grant.outcome, now + REFUSED_PAUSE));
+                return false;
+            }
+            active.last_grant = now;
+            active.stale = false;
+            self.refused = None;
+            self.update(grant, context);
+            return false;
+        }
+        let Some(Attempt {
+            stream,
+            step: Step::Asking { call, .. },
+        }) = &mut self.attempt
+        else {
+            return false;
+        };
+        if stream.stream_id != grant.stream_id || !call.accept(envelope, from) {
+            return false;
+        }
+        let (stream, call) = (*stream, call.clone());
+        self.attempt = None;
+        if grant.outcome != Outcome::Ok {
+            self.refused = Some((grant.outcome, now + REFUSED_PAUSE));
+            return false;
+        }
+        self.refused = None;
+        if self.active.as_ref().is_some_and(|old| old.stream != stream) {
+            self.hang_up(context);
+        }
+        self.active = Some(Active {
+            call,
+            stream,
+            session_id: 0,
+            running: false,
+            run_id: grant.run_id,
+            last_grant: now,
+            last_lease: now,
+            next_lease: now + context.jitter(RENEW_EVERY),
+            stale: false,
+        });
+        self.update(grant, context);
+        let wanted = self.connection.wanted.as_mut();
+        wanted.is_some_and(|wanted| wanted.address.replace(from) != Some(from))
+    }
+
+    /// Opens the gate for the audio that a Grant describes.
+    fn update(&mut self, grant: &Grant, context: &mut Context<'_>) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.running = grant.running;
+        active.run_id = grant.run_id;
+        // Without a session, let the end of the old one through.
+        if grant.session_id != 0 && active.session_id != grant.session_id {
+            active.session_id = grant.session_id;
+            context.out.push(Action::Gate(Gate::Only {
+                address: active.call.address,
+                stream: active.stream,
+                session_id: grant.session_id,
+            }));
+        }
+    }
+
+    /// The address of the source that it is connected to.
+    pub fn other_end(&self) -> Option<SocketAddrV4> {
+        Some(self.active.as_ref()?.call.address)
+    }
+
+    pub fn view(&self, now: f64, audio_arrives: bool) -> SinkView {
+        let (mut status, mut reason) = (SinkStatus::Looking, None);
+        let wanted = self.wanted();
+        let active = self.active.as_ref();
+        if self.config.manual {
+            status = SinkStatus::Manual;
+        } else if wanted.is_none() {
+            status = SinkStatus::Idle;
+        } else if let Some(active) = active.filter(|active| Some(active.stream) == wanted)
+            && (audio_arrives || now - active.last_grant < STALE_AFTER)
+        {
+            status = match (audio_arrives, active.running) {
+                (true, _) => SinkStatus::Playing,
+                (false, true) => SinkStatus::NoAudio,
+                (false, false) => SinkStatus::NoDevice,
+            };
+        } else if let Some((outcome, _)) = self.refused {
+            (status, reason) = (SinkStatus::Refused, Some(outcome));
+        }
+        SinkView {
+            status,
+            reason,
+            wanted: self.connection.wanted.clone(),
+            address: active.map(|active| active.call.address),
+        }
+    }
+}

@@ -1,22 +1,24 @@
 //! Writes the status file while a DAW uses the driver.
 
 use std::fmt::Write;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use osa_live::{ReceiveStats, SendStats, Stats, decibels};
+use osa_live::{ReceiveStats, SendStats, Stats, Watcher, decibels};
 
 use crate::engine::SAMPLE_RATE;
 use crate::mix::MixSender;
 use crate::settings::{Settings, write_status};
 
-struct Mix {
-    target: SocketAddr,
+/// What there is to report.
+struct Scene {
+    settings: Settings,
+    received: Option<ReceiveStats>,
     sent: Arc<SendStats>,
     audio: Arc<Stats>,
+    network: Watcher,
 }
 
 /// Writes a last status when dropped.
@@ -30,24 +32,22 @@ impl Reporter {
     pub fn start(
         settings: Settings,
         received: Option<ReceiveStats>,
-        mix: Option<&MixSender>,
+        mix: &MixSender,
+        network: Watcher,
     ) -> Result<Self, String> {
-        let mix = mix.map(|mix| Mix {
-            target: mix.target,
+        let scene = Scene {
+            settings,
+            received,
             sent: Arc::clone(&mix.sent),
             audio: Arc::clone(&mix.audio),
-        });
+            network,
+        };
         let quit = Arc::new(AtomicBool::new(false));
         let thread_quit = Arc::clone(&quit);
         let work = move || {
             loop {
                 let stopped = thread_quit.load(Acquire);
-                write_status(&describe(
-                    &settings,
-                    received.as_ref(),
-                    mix.as_ref(),
-                    stopped,
-                ));
+                write_status(&scene.describe(stopped));
                 if stopped {
                     return;
                 }
@@ -79,34 +79,83 @@ fn milliseconds(frames: u64) -> f64 {
     frames as f64 * 1000.0 / f64::from(SAMPLE_RATE)
 }
 
-fn describe(
-    settings: &Settings,
-    received: Option<&ReceiveStats>,
-    mix: Option<&Mix>,
-    stopped: bool,
-) -> String {
-    let mut text = String::from("OpenStage Audio, updated every second while a DAW uses it\n\n");
-    let playing = received.is_some_and(|received| received.player.playing.load(Relaxed));
-    let state = if stopped {
-        "stopped, because no DAW is using the driver".to_string()
-    } else if let Some(received) = received
-        && playing
-    {
-        let channels = received.player.channels.load(Relaxed);
-        format!("playing {channels} channels")
-    } else if received.is_some() {
-        format!("waiting for audio on UDP port {}", settings.port)
-    } else {
-        "playing test tones".to_string()
-    };
-    // Writing to a string cannot fail.
-    let _ = writeln!(text, "State: {state}");
-    if let Some(received) = received {
-        let _ = describe_received(&mut text, settings, received);
+impl Scene {
+    fn describe(&self, stopped: bool) -> String {
+        let mut text =
+            String::from("OpenStage Audio, updated every second while a DAW uses it\n\n");
+        // Writing to a string cannot fail.
+        let _ = self.write(&mut text, stopped);
+        // Older versions of Notepad only understand Windows line endings.
+        text.replace('\n', "\r\n")
     }
-    let _ = describe_mix(&mut text, mix);
-    // Older versions of Notepad only understand Windows line endings.
-    text.replace('\n', "\r\n")
+
+    fn write(&self, text: &mut String, stopped: bool) -> std::fmt::Result {
+        let Some(received) = &self.received else {
+            let state = if stopped {
+                "stopped, because no DAW is using the driver"
+            } else {
+                "playing test tones"
+            };
+            writeln!(text, "State: {state}")?;
+            return self.write_mix(text, stopped);
+        };
+        let network = self.network.status();
+        if stopped {
+            writeln!(text, "State: stopped, because no DAW is using the driver")?;
+        } else if received.player.playing.load(Relaxed) {
+            let channels = received.player.channels.load(Relaxed);
+            let sender = received.sender();
+            let sender = sender.map_or_else(String::new, |sender| sender.ip().to_string());
+            match network.source().filter(|_| network.has_key) {
+                Some(source) => {
+                    writeln!(text, "State: playing {channels} channels of {source}")?;
+                    writeln!(text, "Address of the sender: {sender}")?;
+                }
+                None => writeln!(text, "State: playing {channels} channels from {sender}")?,
+            }
+        } else {
+            match self.settings.from {
+                Some(from) => writeln!(text, "State: waiting for audio from {from}")?,
+                None => writeln!(text, "State: {}", network.explain())?,
+            }
+            writeln!(text, "UDP port: {}", self.settings.port)?;
+        }
+        if let Some(stray) = self.network.stray().filter(|_| !stopped) {
+            writeln!(
+                text,
+                "Ignored: audio from {}, because this computer is not connected to it",
+                stray.ip()
+            )?;
+        }
+        describe_received(text, &self.settings, received)?;
+        self.write_mix(text, stopped)
+    }
+
+    fn write_mix(&self, text: &mut String, stopped: bool) -> std::fmt::Result {
+        let mut listeners = self.network.status().explain_listeners();
+        listeners.extend(self.settings.send_to.map(|address| address.to_string()));
+        let listeners = match listeners.as_slice() {
+            _ if stopped => "nobody, because no DAW is using the driver".into(),
+            [] => "nobody. To hear it on another computer, run \"osa connect\"".into(),
+            listeners => listeners.join(", "),
+        };
+        let levels = self.audio.take_live_peaks();
+        let levels: Vec<_> = levels.into_iter().map(decibels).collect();
+        write!(
+            text,
+            "\nMix: outputs 1 and 2 go to {listeners}\n\
+             Mix level: {} dB\n\
+             Mix packets sent: {}\n\
+             Mix packets sent again: {}\n\
+             Mix packets that could not be sent: {}\n\
+             Mix lost because this computer was busy: {:.1} ms\n",
+            levels.join(" and "),
+            self.sent.packets.load(Relaxed),
+            self.sent.resent.load(Relaxed),
+            self.sent.failed.load(Relaxed),
+            milliseconds(self.audio.dropped_frames.load(Relaxed)),
+        )
+    }
 }
 
 fn describe_received(
@@ -150,31 +199,5 @@ fn describe_received(
         stats.late.load(Relaxed),
         stats.rejected.load(Relaxed),
         received.dropped.load(Relaxed),
-    )
-}
-
-fn describe_mix(text: &mut String, mix: Option<&Mix>) -> std::fmt::Result {
-    let Some(mix) = mix else {
-        return writeln!(
-            text,
-            "\nMix: not sent. To send it, set send_to in settings.txt"
-        );
-    };
-    let levels = mix.audio.take_live_peaks();
-    let levels: Vec<_> = levels.into_iter().map(decibels).collect();
-    write!(
-        text,
-        "\nMix: sending outputs 1 and 2 to {}\n\
-         Mix level: {} dB\n\
-         Mix packets sent: {}\n\
-         Mix packets sent again: {}\n\
-         Mix packets that could not be sent: {}\n\
-         Mix lost because this computer was busy: {:.1} ms\n",
-        mix.target,
-        levels.join(" and "),
-        mix.sent.packets.load(Relaxed),
-        mix.sent.resent.load(Relaxed),
-        mix.sent.failed.load(Relaxed),
-        milliseconds(mix.audio.dropped_frames.load(Relaxed)),
     )
 }

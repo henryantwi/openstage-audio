@@ -1,11 +1,15 @@
 //! Sends audio to an OSA receiver: every input channel of an audio device, or test
 //! tones that the receiver can check exactly.
+//!
+//! Without a receiver's address, it waits for others to connect, and keeps running
+//! whatever happens to the device.
 
+mod restart;
 mod tones;
 
 use std::error::Error;
 use std::io::{IsTerminal, Write};
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -13,13 +17,14 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::DeviceTrait;
 use cpal::{FromSample, I24, SizedSample};
+use osa_control::SourceConfig;
 use osa_input::{choose_config, describe, find_device, listen, meter_rows};
 use osa_live::{
-    Job, Paced, QueueReader, SendStats, Source, Stats, Totals, device_id, open_socket, queue,
-    random_id, send,
+    Job, Network, NetworkConfig, Paced, Port, QueueReader, SendStats, Source, Stats, Totals,
+    device_id, load_code, queue, send, session_id,
 };
 use osa_protocol::SampleFormat;
-use osa_transport::{DEFAULT_PORT, StreamConfig, stay_awake};
+use osa_transport::{DEFAULT_PORT, SEND_PORT, StreamConfig, stay_awake};
 
 use tones::Tones;
 
@@ -35,14 +40,24 @@ const QUEUE_FRAMES: usize = SAMPLE_RATE as usize / 2;
 const MAX_CHANNELS: u16 = 256;
 /// A device that has given no audio for this long has stopped.
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tells this stream from the DAW's mix on the same computer.
+const STREAM_ID: u16 = 0;
+/// How often to look for a device that is gone.
+const RETRY_AFTER: Duration = Duration::from_secs(2);
 
 const USAGE: &str = "\
-Sends every input channel of an audio device to an OSA receiver.
+Sends every input channel of an audio device to other computers.
 Without --device, it sends test tones instead.
 
-Usage: osa-send <receiver address> [options]
+Usage: osa-send [receiver address] [options]
 
-  <receiver address>  For example 192.168.1.20 (port 47800 unless given)
+  Normally, leave the address out. It then keeps running, and sends to the
+  computers that were connected to this one with \"osa connect\".
+
+  [receiver address]  Only send to this computer, whether it asks or not, and stop
+                      when the device does. For networks where the computers cannot
+                      find each other. For example 192.168.1.20 (port 47800 unless
+                      given)
   --device <name>     Device to capture, by any part of its name, or \"default\"
                       for the system's default input
   --host <name>       Only look in this audio system, such as ASIO or WASAPI.
@@ -50,14 +65,18 @@ Usage: osa-send <receiver address> [options]
   --channels <n>      Channels to send, 1 to 256
                       (default: the most the device offers, or 48 test tones)
   --seconds <n>       Stop after this long (default: until Ctrl+C)
+  --port <n>          UDP port to use when there is no address (default: 47802)
   --no-resend         Do not send lost packets again when the receiver asks";
 
+#[derive(Debug)]
 struct Options {
-    target: SocketAddr,
+    /// Without one, whoever is connected gets the audio.
+    target: Option<SocketAddr>,
     device: Option<String>,
     host: Option<String>,
     channels: Option<u16>,
     seconds: Option<f64>,
+    port: u16,
     resend: bool,
 }
 
@@ -73,7 +92,7 @@ fn main() -> ExitCode {
 
 fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     let (mut target, mut device, mut host) = (None, None, None);
-    let (mut channels, mut seconds, mut resend) = (None, None, true);
+    let (mut channels, mut seconds, mut port, mut resend) = (None, None, None, true);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -82,6 +101,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
             "--host" => host = Some(value()?),
             "--channels" => channels = Some(value()?.parse()?),
             "--seconds" => seconds = Some(value()?.parse()?),
+            "--port" => port = Some(value()?.parse()?),
             "--no-resend" => resend = false,
             _ if arg.starts_with('-') || target.is_some() => {
                 return Err(format!("unexpected {arg:?}\n\n{USAGE}").into());
@@ -98,13 +118,16 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
     if host.is_some() && device.is_none() {
         return Err("--host needs --device too, for example --device default".into());
     }
-    let target = target.ok_or(format!("no receiver address given\n\n{USAGE}"))?;
+    if port.is_some() && target.is_some() {
+        return Err("--port cannot be combined with a receiver address".into());
+    }
     Ok(Some(Options {
         target,
         device,
         host,
         channels,
         seconds,
+        port: port.unwrap_or(SEND_PORT),
         resend,
     }))
 }
@@ -182,23 +205,26 @@ impl Capture {
     }
 
     /// Shows levels until sending ends or the device fails.
-    fn watch(&self, sending: &SendStats, ended: impl Fn() -> bool) {
+    fn watch(&self, sending: &SendStats, outlet: &Outlet, ended: impl Fn() -> bool) {
         let started = Instant::now();
         let live = std::io::stdout().is_terminal();
         let mut drawn = false;
         let mut failed_before = 0;
+        let mut log = Log::default();
         while !ended() && self.fatal.get().is_none() {
             std::thread::sleep(Duration::from_millis(200));
             if !live {
+                log.note(outlet);
                 continue;
             }
             let rows = meter_rows(&self.stats.take_live_peaks());
             if drawn {
-                print!("\x1b[{}A", rows.len() + 1);
+                print!("\x1b[{}A", rows.len() + 2);
             }
             for row in rows {
                 println!("\x1b[2K{row}");
             }
+            println!("\x1b[2K{}", outlet.describe());
             let failed = sending.failed.load(Relaxed);
             let mut trouble = String::new();
             if failed > failed_before {
@@ -250,6 +276,81 @@ impl Capture {
     }
 }
 
+/// Where the audio leaves this computer.
+enum Outlet {
+    /// To one address from the command line.
+    Fixed(Port, SocketAddr),
+    /// To whoever is connected.
+    Managed(Network),
+}
+
+impl Outlet {
+    fn open(options: &Options) -> Result<Self> {
+        let Some(target) = options.target else {
+            let source = SourceConfig {
+                stream_id: STREAM_ID,
+                name: osa_control::stream_name(STREAM_ID),
+                channels: 0,
+                sample_rate: SAMPLE_RATE,
+            };
+            let config = || NetworkConfig {
+                port: options.port,
+                sink: None,
+                source: Some(source.clone()),
+            };
+            let network = restart::wait_for_port(|| Network::start(config()))?;
+            return Ok(Self::Managed(network));
+        };
+        let any = match target {
+            SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+            SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+        };
+        let port = Port::open(any)?;
+        port.set_fixed_target(target);
+        Ok(Self::Fixed(port, target))
+    }
+
+    fn port(&self) -> &Port {
+        match self {
+            Self::Fixed(port, _) => port,
+            Self::Managed(network) => network.port(),
+        }
+    }
+
+    fn set_session(&self, session_id: u32, channels: u16) {
+        if let Self::Managed(network) = self {
+            network.set_session(session_id, channels);
+        }
+    }
+
+    fn describe(&self) -> String {
+        let network = match self {
+            Self::Fixed(_, target) => return format!("Going to {target}"),
+            Self::Managed(network) => network,
+        };
+        let status = network.status();
+        match status.explain_listeners().as_slice() {
+            _ if !status.has_key => "Nobody can connect yet. Run \"osa pair\" first".into(),
+            [] => "Nobody is listening yet. Connect with \"osa connect\"".into(),
+            listeners => format!("Going to {}", listeners.join(", ")),
+        }
+    }
+}
+
+/// Prints where the audio goes each time that changes, when there is no live display.
+#[derive(Default)]
+struct Log(String);
+
+impl Log {
+    fn note(&mut self, outlet: &Outlet) {
+        let text = outlet.describe();
+        if text != self.0 {
+            println!("{text}");
+            self.0 = text;
+        }
+    }
+}
+
 fn run() -> Result<()> {
     let Some(options) = parse_options(std::env::args().skip(1))? else {
         println!("{USAGE}");
@@ -265,79 +366,137 @@ fn run() -> Result<()> {
     })?;
     stay_awake();
 
-    let socket = open_socket(options.target)?;
-    let device_id = device_id()?;
+    let outlet = Outlet::open(&options)?;
+    let started = Instant::now();
+    let left = || options.seconds.map(|s| s - started.elapsed().as_secs_f64());
+    if let Outlet::Fixed(..) = outlet {
+        return send_once(&options, &outlet, options.seconds, &quit);
+    }
+    if let Err(err) = load_code() {
+        eprintln!("This computer's system code cannot be read, so nobody can connect: {err}");
+    }
+    let mut last_problem = String::new();
+    loop {
+        let result = send_once(&options, &outlet, left(), &quit);
+        let over = || quit.load(Relaxed) || left().is_some_and(|left| left <= 0.0);
+        let Err(problem) = result else {
+            return Ok(());
+        };
+        let problem = problem.to_string();
+        if over() {
+            return Err(problem.into());
+        }
+        // Not the same words every two seconds, all night.
+        if problem != last_problem {
+            eprintln!(
+                "{problem}\nTrying again every {} seconds.",
+                RETRY_AFTER.as_secs()
+            );
+            last_problem = problem;
+        }
+        let failed = Instant::now();
+        while failed.elapsed() < RETRY_AFTER && !over() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if over() {
+            return Ok(());
+        }
+    }
+}
+
+/// Sends until the time is up, `quit` is set or the device fails.
+fn send_once(
+    options: &Options,
+    outlet: &Outlet,
+    seconds: Option<f64>,
+    quit: &AtomicBool,
+) -> Result<()> {
     let (capture, source, channels): (_, Box<dyn Source + Send>, _) = match &options.device {
         Some(name) => {
-            let (capture, reader) = Capture::start(name, &options)?;
+            let (capture, reader) = Capture::start(name, options)?;
             let channels = capture.channels;
             println!(
-                "Sending {channels} channels from {} to {} (Ctrl+C to stop)",
-                capture.name, options.target
+                "Sending {channels} channels from {} (Ctrl+C to stop)",
+                capture.name
             );
             (Some(capture), Box::new(Paced::new(reader)), channels)
         }
         None => {
             let channels = options.channels.unwrap_or(48);
-            println!(
-                "Sending {channels} channels of test tones to {} (Ctrl+C to stop)",
-                options.target
-            );
+            println!("Sending {channels} channels of test tones (Ctrl+C to stop)");
             let tones = Tones::new(channels.into());
             (None, Box::new(tones), channels)
         }
     };
+    let config = StreamConfig {
+        device_id: device_id()?,
+        session_id: session_id(),
+        stream_id: STREAM_ID,
+        sample_rate: SAMPLE_RATE,
+        channels,
+        frames_per_packet: FRAMES,
+        format: SampleFormat::Int24,
+    };
     let job = Job {
-        config: StreamConfig {
-            device_id,
-            session_id: random_id() as u32,
-            stream_id: 0,
-            sample_rate: SAMPLE_RATE,
-            channels,
-            frames_per_packet: FRAMES,
-            format: SampleFormat::Int24,
-        },
-        socket,
-        target: options.target,
-        total_blocks: match options.seconds {
+        total_blocks: match seconds {
             Some(seconds) => (seconds * f64::from(SAMPLE_RATE) / f64::from(FRAMES)) as u64,
             None => u64::MAX,
         },
         resend: options.resend,
         source_timeout: Some(DEVICE_TIMEOUT),
+        ..Job::new(config, outlet.port())
     };
 
     // Sending has a thread of its own, because writing to a console can block.
-    let stats = Arc::new(SendStats::default());
-    let sending = {
-        let (stats, quit) = (Arc::clone(&stats), Arc::clone(&quit));
-        std::thread::spawn(move || send(source, &job, &stats, &quit))
-    };
-    if let Some(capture) = &capture {
-        capture.watch(&stats, || sending.is_finished());
-        quit.store(true, Relaxed);
-    }
-    let totals = sending.join().expect("the sending thread panicked")?;
+    let stats = SendStats::default();
+    let requests = outlet.port().requests();
+    let stop = AtomicBool::new(false);
+    outlet.set_session(config.session_id, channels);
+    let totals = std::thread::scope(|scope| {
+        let (job, sent, quit_sending) = (&job, &stats, &stop);
+        let sending = scope.spawn(move || send(source, job, &requests, sent, quit_sending));
+        let ended = || sending.is_finished() || quit.load(Relaxed);
+        match &capture {
+            Some(capture) => capture.watch(&stats, outlet, ended),
+            None => {
+                let mut log = Log::default();
+                while !ended() {
+                    log.note(outlet);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        stop.store(true, Relaxed);
+        sending.join().expect("the sending thread panicked")
+    });
+    outlet.set_session(0, channels);
 
     if let Some(capture) = &capture {
         capture.report();
     }
     report(&totals, &stats, options.resend);
-    if let Some(err) = capture.as_ref().and_then(|capture| capture.fatal.get()) {
+    let fatal = capture.as_ref().and_then(|capture| capture.fatal.get());
+    let problem = match fatal {
+        Some(err) => Some(format!("the audio device stopped: {err}")),
+        None if totals.device_silent => Some("the audio device stopped giving audio".into()),
+        None => None,
+    };
+    if let Some(problem) = &problem {
         // Said now, because closing a driver whose device has gone can take a while.
-        eprintln!("The audio device stopped. Closing it.");
-        return Err(format!("the audio device stopped: {err}").into());
+        eprintln!("{problem}. Closing it.");
     }
-    if totals.device_silent {
-        eprintln!("The audio device gives no audio. Closing it.");
-        return Err("the audio device stopped giving audio".into());
+    let again = matches!(outlet, Outlet::Managed(_)) && !quit.load(Relaxed);
+    restart::unless_done(again, || drop(capture));
+    if let Some(problem) = problem {
+        return Err(problem.into());
     }
     match totals.last_error {
-        Some(err) => {
+        // Receivers come and go, and the others still got everything.
+        Some(err) if options.target.is_some() => {
             let failed = stats.failed.load(Relaxed);
             Err(format!("{failed} packets could not be sent: {err}").into())
         }
-        None => Ok(()),
+        _ => Ok(()),
     }
 }
 
@@ -376,18 +535,20 @@ mod tests {
     fn a_device_is_only_captured_when_asked_for() {
         let options = parse(&["127.0.0.1"]).unwrap().unwrap();
         assert_eq!(options.device, None);
-        assert_eq!(options.target.port(), DEFAULT_PORT);
+        assert_eq!(options.target.unwrap().port(), DEFAULT_PORT);
         let options = parse(&["127.0.0.1:5", "--device", "wing", "--host", "asio"]);
         let options = options.unwrap().unwrap();
         assert_eq!(options.device.as_deref(), Some("wing"));
-        assert_eq!(options.target.port(), 5);
+        assert_eq!(options.target.unwrap().port(), 5);
+        let options = parse(&["--device", "wing"]).unwrap().unwrap();
+        assert_eq!((options.target, options.port), (None, SEND_PORT));
     }
 
     #[test]
     fn bad_options_are_rejected() {
         for args in [
-            &["--device", "wing"][..],
-            &["127.0.0.1", "--device"],
+            &["127.0.0.1", "--device"][..],
+            &["127.0.0.1", "--port", "5"],
             &["127.0.0.1", "--channels", "0"],
             &["127.0.0.1", "--channels", "257"],
             &["127.0.0.1", "--host", "asio"],

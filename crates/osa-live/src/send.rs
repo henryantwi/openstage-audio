@@ -1,22 +1,66 @@
-//! Sends audio to one receiver, and answers its requests for lost packets.
+//! Sends audio to its receivers, and answers their requests for lost packets.
 
-use std::io::{self, ErrorKind};
+use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use osa_protocol::MAX_PACKET_LEN;
-use osa_transport::{StreamConfig, StreamSender, prioritise_thread};
-use socket2::SockRef;
+use osa_transport::{ResendQueue, StreamConfig, StreamSender, prioritise_thread};
 
 use crate::Piece;
+use crate::port::{Port, lock};
 
 /// A pause of the sending thread that is worth telling the user about.
 const LONG_PAUSE: Duration = Duration::from_millis(100);
 /// When this far behind, new audio goes first and resending has to wait.
 const RESEND_LAG: Duration = Duration::from_millis(5);
+
+/// Where to send audio. This can change at any time.
+#[derive(Default)]
+pub struct Targets {
+    /// Counts the changes, so that sending only takes the lock when there are some.
+    version: AtomicU64,
+    list: Mutex<TargetList>,
+}
+
+#[derive(Default)]
+struct TargetList {
+    /// From the settings. It gets audio whether it asks or not.
+    fixed: Option<SocketAddr>,
+    leased: Vec<(SocketAddr, Instant)>,
+}
+
+impl Targets {
+    pub fn set_fixed(&self, address: SocketAddr) {
+        lock(&self.list).fixed = Some(address);
+        self.version.fetch_add(1, Release);
+    }
+
+    /// Sets who gets audio because they asked for it, and until when.
+    pub(crate) fn set_leased(&self, leased: Vec<(SocketAddr, Instant)>) {
+        lock(&self.list).leased = leased;
+        self.version.fetch_add(1, Release);
+    }
+
+    fn list(&self) -> Vec<(SocketAddr, Option<Instant>)> {
+        let list = lock(&self.list);
+        let fixed = list.fixed.map(|address| (address, None));
+        let leased = list.leased.iter();
+        // Nobody gets everything twice.
+        let leased = leased.filter(|(address, _)| Some(*address) != list.fixed);
+        let leased = leased.map(|&(address, until)| (address, Some(until)));
+        fixed.into_iter().chain(leased).collect()
+    }
+}
+
+/// A receiver, as the sending thread sees it.
+struct Listener {
+    address: SocketAddr,
+    until: Option<Instant>,
+    asked: ResendQueue,
+}
 
 /// Where the audio to send comes from.
 pub trait Source {
@@ -68,83 +112,45 @@ pub struct Totals {
     pub device_silent: bool,
 }
 
-pub fn open_socket(target: SocketAddr) -> io::Result<UdpSocket> {
-    let local = if target.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let socket = UdpSocket::bind(local)?;
-    SockRef::from(&socket).set_send_buffer_size(1 << 20)?;
-    socket.set_read_timeout(Some(Duration::from_millis(100)))?;
-    Ok(socket)
-}
-
-/// Reads what receivers send back and passes it to the sending thread.
-fn listen(socket: &UdpSocket, requests: &SyncSender<Vec<u8>>, quit: &AtomicBool) {
-    // Late answers are useless, so this must not wait for other programs.
-    prioritise_thread();
-    let mut buffer = [0; MAX_PACKET_LEN];
-    while !quit.load(Relaxed) {
-        match socket.recv_from(&mut buffer) {
-            // If the queue is full, receivers ask again.
-            Ok((length, _)) => drop(requests.try_send(buffer[..length].to_vec())),
-            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
-            // Windows says so when the receiver is not running. It may start later.
-            Err(err) if err.kind() == ErrorKind::ConnectionReset => {}
-            // A datagram too big for the buffer, so not a request.
-            Err(err) if err.raw_os_error() == Some(10_040) => {}
-            // Whatever it is, never give up, and never spin.
-            Err(_) => std::thread::sleep(Duration::from_millis(1)),
-        }
-    }
-}
-
 /// How to send a stream.
 pub struct Job {
     pub config: StreamConfig,
-    pub socket: UdpSocket,
-    pub target: SocketAddr,
+    pub socket: Arc<UdpSocket>,
+    pub targets: Arc<Targets>,
     pub total_blocks: u64,
     pub resend: bool,
     /// Stop when the source has given no audio for this long.
     pub source_timeout: Option<Duration>,
 }
 
-/// Sends until `quit` is set, all blocks have gone out or the source stops. Then
-/// sets `quit` itself.
-pub fn send(
-    source: impl Source,
-    job: &Job,
-    stats: &SendStats,
-    quit: &Arc<AtomicBool>,
-) -> io::Result<Totals> {
-    let (sender, requests) = sync_channel(64);
-    let listener = if job.resend {
-        let (socket, quit) = (job.socket.try_clone()?, Arc::clone(quit));
-        Some(std::thread::spawn(move || listen(&socket, &sender, &quit)))
-    } else {
-        None
-    };
-    let totals = run(source, job, stats, &requests, quit);
-    quit.store(true, Relaxed);
-    if let Some(listener) = listener {
-        listener.join().expect("the listening thread panicked");
+impl Job {
+    /// Sends from a port to its targets, for as long as the source gives audio.
+    pub fn new(config: StreamConfig, port: &Port) -> Self {
+        Self {
+            config,
+            socket: Arc::clone(&port.socket),
+            targets: Arc::clone(&port.targets),
+            total_blocks: u64::MAX,
+            resend: true,
+            source_timeout: None,
+        }
     }
-    Ok(totals)
 }
 
-fn run(
+/// Sends until `quit` is set, all blocks have gone out or the source stops.
+/// `requests` comes from the port.
+pub fn send(
     mut source: impl Source,
     job: &Job,
+    requests: &Receiver<(SocketAddr, Vec<u8>)>,
     stats: &SendStats,
-    requests: &Receiver<Vec<u8>>,
     quit: &AtomicBool,
 ) -> Totals {
     let mut stream = StreamSender::new(job.config);
     let mut totals = Totals::default();
+    let (mut listeners, mut version) = (Vec::<Listener>::new(), None);
     let (mut bytes, mut last_error) = (0, None);
-    let mut send = |packet: &[u8]| match job.socket.send_to(packet, job.target) {
+    let mut send = |packet: &[u8], address| match job.socket.send_to(packet, address) {
         Ok(_) => bytes += packet.len() as u64,
         Err(err) => {
             stats.failed.fetch_add(1, Relaxed);
@@ -172,6 +178,16 @@ fn run(
         }
         std::thread::sleep(due.saturating_duration_since(now));
 
+        let newest = job.targets.version.load(Acquire);
+        if version != Some(newest) {
+            version = Some(newest);
+            update(&mut listeners, job.targets.list());
+        }
+        // This thread checks the time itself, so that audio stops even if whatever
+        // keeps the list has failed.
+        let now = Instant::now();
+        listeners.retain(|listener| listener.until.is_none_or(|until| now < until));
+
         source.tick();
         while blocks < job.total_blocks
             && let Some(piece) = source.read()
@@ -180,8 +196,12 @@ fn run(
             match piece {
                 Piece::Audio(block) => {
                     let count = |packet: &[u8]| {
-                        stats.packets.fetch_add(1, Relaxed);
-                        send(packet);
+                        if !listeners.is_empty() {
+                            stats.packets.fetch_add(1, Relaxed);
+                        }
+                        for listener in &listeners {
+                            send(packet, listener.address);
+                        }
                     };
                     stream
                         .send_block(block, count)
@@ -202,14 +222,23 @@ fn run(
             break;
         }
 
-        for request in requests.try_iter() {
-            if !stream.request(&request) {
+        for (from, request) in requests.try_iter() {
+            // Only for those who get the audio anyway, and only to them. Otherwise a
+            // forged request could aim traffic at someone else.
+            let listener = listeners.iter_mut().find(|l| l.address == from);
+            let valid = job.resend
+                && listener.is_some_and(|listener| stream.request(&mut listener.asked, &request));
+            if !valid {
                 stats.bad_requests.fetch_add(1, Relaxed);
             }
         }
-        if started.elapsed() <= due - started + RESEND_LAG {
-            let resent = stream.resend(&mut send) as u64;
-            stats.resent.fetch_add(resent, Relaxed);
+        for listener in &mut listeners {
+            if started.elapsed() > due - started + RESEND_LAG {
+                break;
+            }
+            let address = listener.address;
+            let resent = stream.resend(&mut listener.asked, |packet| send(packet, address));
+            stats.resent.fetch_add(resent as u64, Relaxed);
         }
     }
     Totals {
@@ -220,41 +249,61 @@ fn run(
     }
 }
 
+/// Takes over a new list, without forgetting what those who stay have asked for.
+fn update(listeners: &mut Vec<Listener>, list: Vec<(SocketAddr, Option<Instant>)>) {
+    let mut old = std::mem::take(listeners);
+    for (address, until) in list {
+        let known = old.iter().position(|listener| listener.address == address);
+        let asked = known.map(|index| old.swap_remove(index).asked);
+        listeners.push(Listener {
+            address,
+            until,
+            asked: asked.unwrap_or_default(),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Paced, QueueWriter, Stats, queue};
-    use osa_protocol::{MediaPacket, SampleFormat};
+    use osa_protocol::{MAX_PACKET_LEN, MediaPacket, ResendRequest, SampleFormat, SequenceRange};
+    use socket2::SockRef;
 
     const FRAMES: u16 = 48;
 
-    /// A two-channel device, a job that sends it, and the socket it arrives at.
-    fn device(total_blocks: u64) -> (QueueWriter, Paced, Job, UdpSocket) {
+    fn receiver() -> UdpSocket {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
         SockRef::from(&receiver)
             .set_recv_buffer_size(1 << 20)
             .unwrap();
         let timeout = Some(Duration::from_secs(1));
         receiver.set_read_timeout(timeout).unwrap();
-        let target = receiver.local_addr().unwrap();
+        receiver
+    }
+
+    /// A two-channel device, and a job that sends it.
+    fn device(port: &Port, total_blocks: u64) -> (QueueWriter, Paced, Job) {
         let (writer, reader) = queue(2, 24_000, FRAMES.into(), &Arc::new(Stats::new(2)));
-        let job = Job {
-            config: StreamConfig {
-                device_id: 1,
-                session_id: 1,
-                stream_id: 0,
-                sample_rate: 48_000,
-                channels: 2,
-                frames_per_packet: FRAMES,
-                format: SampleFormat::Int24,
-            },
-            socket: open_socket(target).unwrap(),
-            target,
-            total_blocks,
-            resend: true,
-            source_timeout: Some(Duration::from_millis(500)),
+        let config = StreamConfig {
+            device_id: 1,
+            session_id: 1,
+            stream_id: 0,
+            sample_rate: 48_000,
+            channels: 2,
+            frames_per_packet: FRAMES,
+            format: SampleFormat::Int24,
         };
-        (writer, Paced::new(reader), job, receiver)
+        let job = Job {
+            total_blocks,
+            source_timeout: Some(Duration::from_millis(500)),
+            ..Job::new(config, port)
+        };
+        (writer, Paced::new(reader), job)
+    }
+
+    fn port() -> Port {
+        Port::open("127.0.0.1:0".parse().unwrap()).unwrap()
     }
 
     /// Receives the next packet and returns the block it belongs to.
@@ -269,13 +318,13 @@ mod tests {
 
     #[test]
     fn a_device_that_goes_quiet_ends_the_stream() {
-        let (mut writer, source, job, receiver) = device(u64::MAX);
+        let (port, receiver) = (port(), receiver());
+        port.targets.set_fixed(receiver.local_addr().unwrap());
+        let (mut writer, source, job) = device(&port, u64::MAX);
         writer.push(&[1_i32 << 8; 2 * 9_610]);
-        let quit = Arc::new(AtomicBool::new(false));
-        let stats = SendStats::default();
-        let totals = send(source, &job, &stats, &quit).unwrap();
+        let (stats, quit) = (SendStats::default(), AtomicBool::new(false));
+        let totals = send(source, &job, &port.requests(), &stats, &quit);
         assert!(totals.device_silent);
-        assert!(quit.load(Relaxed));
         assert_eq!(
             (stats.packets.into_inner(), stats.failed.into_inner()),
             (200, 0)
@@ -287,7 +336,9 @@ mod tests {
 
     #[test]
     fn audio_lost_before_sending_leaves_a_gap_in_time() {
-        let (mut writer, source, job, receiver) = device(640);
+        let (port, receiver) = (port(), receiver());
+        port.targets.set_fixed(receiver.local_addr().unwrap());
+        let (mut writer, source, job) = device(&port, 640);
         let callback = [1_i32 << 8; 2 * 480];
         // The queue holds 500 blocks, so the last 130 of these 630 are lost.
         for _ in 0..63 {
@@ -297,13 +348,69 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             writer.push(&callback);
         });
-        let quit = Arc::new(AtomicBool::new(false));
-        let stats = SendStats::default();
-        send(source, &job, &stats, &quit).unwrap();
+        let (stats, quit) = (SendStats::default(), AtomicBool::new(false));
+        send(source, &job, &port.requests(), &stats, &quit);
         device.join().unwrap();
         assert_eq!(stats.packets.into_inner(), 510);
         for block in (0..500).chain(630..640) {
             assert_eq!(receive(&receiver), block);
         }
+    }
+
+    #[test]
+    fn each_receiver_gets_its_own_answers_until_its_time_is_up() {
+        let port = port();
+        let address = port.socket.local_addr().unwrap();
+        let [fixed, leased, stranger] = [(); 3].map(|()| receiver());
+        port.targets.set_fixed(fixed.local_addr().unwrap());
+        let until = Instant::now() + Duration::from_millis(600);
+        let target = (leased.local_addr().unwrap(), until);
+        port.targets.set_leased(vec![target]);
+        let (mut writer, source, job) = device(&port, 1200);
+        let requests = port.requests();
+        let (stats, quit) = (SendStats::default(), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let (job, stats, quit) = (&job, &stats, &quit);
+            scope.spawn(move || send(source, job, &requests, stats, quit));
+            scope.spawn(move || {
+                for _ in 0..1200 {
+                    writer.push(&[1_i32 << 8; 96]);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            scope.spawn(|| {
+                for block in 0..100 {
+                    assert_eq!(receive(&leased), block);
+                }
+                let range = SequenceRange {
+                    first: 10,
+                    count: 3,
+                };
+                let mut request = [0; 100];
+                let length = ResendRequest::encode(1, 1, 0, &[range], &mut request).unwrap();
+                for socket in [&leased, &stranger] {
+                    socket.send_to(&request[..length], address).unwrap();
+                }
+                let (mut again, mut newest) = (Vec::new(), 0);
+                let mut buffer = [0; MAX_PACKET_LEN];
+                while let Ok(length) = leased.recv(&mut buffer) {
+                    let header = MediaPacket::parse(&buffer[..length]).unwrap().header;
+                    if header.resent {
+                        again.push(header.sequence);
+                    }
+                    newest = newest.max(header.sequence);
+                }
+                assert_eq!(again, [10, 11, 12]);
+                assert!((300..900).contains(&newest), "{newest}");
+            });
+        });
+        // The fixed one gets everything, once, and nobody else gets anything.
+        for block in 0..1200 {
+            assert_eq!(receive(&fixed), block);
+        }
+        stranger.set_nonblocking(true).unwrap();
+        assert!(stranger.recv(&mut [0; 1452]).is_err());
+        assert_eq!(stats.resent.into_inner(), 3);
+        assert_eq!(stats.bad_requests.into_inner(), 1);
     }
 }

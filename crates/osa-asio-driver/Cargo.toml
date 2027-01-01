@@ -12,6 +12,7 @@ name = "osa_asio"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+osa-control = { path = "../osa-control" }
 osa-live = { path = "../osa-live" }
 osa-protocol = { path = "../osa-protocol" }
 osa-test-signal = { path = "../osa-test-signal" }

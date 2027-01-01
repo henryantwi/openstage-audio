@@ -1,6 +1,6 @@
 use osa_protocol::EncodeError;
 
-use crate::{Packetizer, Resender, StreamConfig};
+use crate::{Packetizer, ResendQueue, Resender, StreamConfig};
 
 /// Packets that may always be sent again after a block. With one packet per block,
 /// repairs would otherwise take as long as the dropout did, and leave no time to
@@ -50,15 +50,15 @@ impl StreamSender {
 
     /// Takes a datagram from a receiver. Returns false if it is not a valid
     /// request for this stream.
-    pub fn request(&mut self, datagram: &[u8]) -> bool {
-        self.resender.request(datagram)
+    pub fn request(&self, receiver: &mut ResendQueue, datagram: &[u8]) -> bool {
+        self.resender.request(receiver, datagram)
     }
 
-    /// Sends some of the packets that were asked for. Call this after each
-    /// block, unless running late. Returns how many were sent.
-    pub fn resend(&mut self, send: impl FnMut(&[u8])) -> usize {
+    /// Sends some of the packets that one receiver asked for. Call this after
+    /// each block, unless running late. Returns how many were sent.
+    pub fn resend(&mut self, receiver: &mut ResendQueue, send: impl FnMut(&[u8])) -> usize {
         // Faster than the audio itself, to catch up after a dropout.
         let limit = (self.fresh * 3 / 2).max(MIN_RESEND);
-        self.resender.resend(limit, send)
+        self.resender.resend(receiver, limit, send)
     }
 }

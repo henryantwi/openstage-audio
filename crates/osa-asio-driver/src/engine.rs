@@ -10,17 +10,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use osa_live::{Feed, QueueWriter, ReceiveConfig, Receiver};
+use osa_live::{Feed, ListenConfig, Network, NetworkConfig, QueueWriter, SinkSetup};
 use osa_test_signal::tone;
 use osa_transport::prioritise_thread;
 use windows_sys::Win32::Media::timeGetTime;
 
 use crate::abi::*;
-use crate::mix::MixSender;
+use crate::mix::{self, MixSender};
 use crate::settings::{Settings, Source, write_status};
 use crate::status::Reporter;
 
 pub const INPUTS: usize = 48;
+/// Tells the inputs from the other destinations of this computer.
+const SINK_ID: u16 = 0;
 /// The DAW's stereo mix.
 pub const OUTPUTS: usize = 2;
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -73,39 +75,55 @@ struct Running {
 /// Everything that runs besides the audio thread. Each part stops when dropped, in
 /// this order, so that the last status is complete.
 struct Links {
-    _receiver: Option<Receiver>,
-    _mix: Option<MixSender>,
+    mix: MixSender,
+    network: Network,
     _reporter: Reporter,
+}
+
+impl Drop for Links {
+    fn drop(&mut self) {
+        // Both at once, because a DAW waits for this.
+        self.mix.quit();
+        self.network.quit();
+    }
 }
 
 /// The audio thread's ends of the links.
 struct Ends {
     /// Without it, the inputs play test tones.
     feed: Option<Feed>,
-    /// Without it, what the DAW plays is thrown away.
-    mix: Option<QueueWriter>,
+    mix: QueueWriter,
 }
 
 fn link(settings: &Settings, buffer_frames: usize) -> Result<(Links, Ends), String> {
-    let (receiver, feed) = match settings.source {
-        Source::Tones => None,
-        Source::Network => Some(Receiver::start(ReceiveConfig {
-            port: settings.port,
+    let receives = settings.source == Source::Network;
+    let network = Network::start(NetworkConfig {
+        // Test tones need no port that others know.
+        port: if receives { settings.port } else { 0 },
+        sink: receives.then_some(SinkSetup {
+            sink_id: SINK_ID,
+            channels: INPUTS as u16,
             from: settings.from,
-            channels: INPUTS,
-            sample_rate: SAMPLE_RATE,
-            delay: Duration::from_millis(settings.delay_ms.into()),
-            // The DAW takes a whole buffer at once.
-            block: Duration::from_secs_f64(buffer_frames as f64 / f64::from(SAMPLE_RATE)),
-        })?),
+        }),
+        source: Some(mix::describe()),
+    })?;
+    if let Some(target) = settings.send_to {
+        network.set_fixed_target(target);
     }
-    .unzip();
-    let (sender, mix) = settings.send_to.map(MixSender::start).transpose()?.unzip();
-    let received = receiver.as_ref().map(|receiver| receiver.stats().clone());
-    let reporter = Reporter::start(*settings, received, sender.as_ref())?;
+    let config = ListenConfig {
+        channels: INPUTS,
+        sample_rate: SAMPLE_RATE,
+        delay: Duration::from_millis(settings.delay_ms.into()),
+        // The DAW takes a whole buffer at once.
+        block: Duration::from_secs_f64(buffer_frames as f64 / f64::from(SAMPLE_RATE)),
+    };
+    let listening = receives.then(|| network.port().listen(config));
+    let (feed, received) = listening.unzip();
+    let (sender, mix) = MixSender::start(&network)?;
+    let reporter = Reporter::start(*settings, received, &sender, network.watcher())?;
     let links = Links {
-        _receiver: receiver,
-        _mix: sender,
+        mix: sender,
+        network,
         _reporter: reporter,
     };
     Ok((links, Ends { feed, mix }))
@@ -351,16 +369,14 @@ fn run(buffers: &Buffers, position: &Position, quit: &AtomicBool, ends: Ends) {
             Some(feed) => feed.render(due, &mut audio),
         }
         copy_to_inputs(buffers, half, &audio);
-        if let Some(mix) = &mut mix {
-            // The host had until now to fill the other half.
-            if frame > 0 {
-                take_outputs(buffers, half ^ 1, &mut played);
-                mix.push(&played);
-            }
-            // Keeps what follows at the right time, as the listener's clock went on.
-            if missed > 0 {
-                mix.skip(missed);
-            }
+        // The host had until now to fill the other half.
+        if frame > 0 {
+            take_outputs(buffers, half ^ 1, &mut played);
+            mix.push(&played);
+        }
+        // Keeps what follows at the right time, as the listeners' clocks went on.
+        if missed > 0 {
+            mix.skip(missed);
         }
         // SAFETY: a plain system call. ASIO defines system time by this clock.
         let nanoseconds = u64::from(unsafe { timeGetTime() }) * 1_000_000;
