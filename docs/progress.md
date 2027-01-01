@@ -91,6 +91,8 @@ The brief's phase 5, using an existing virtual device, was skipped.
 | Both laptops on Wi-Fi, 30 seconds, before lost packets were sent again | 92% lost, cause not found |
 | Sender stopped and started again, pretend computers on one real one | Sound back about 1 second after it started |
 | DAW stopped and started again, the same way | Sound back after about 1 second |
+| The mix as OBS would capture it from `osa-listen`, the same way, 18 seconds | No breaks in the sound |
+| A capture driver that hangs, simulated | `osa-send` notices, ends the stuck part and starts it again |
 | Laptop microphone to the test receiver, one computer, 10 seconds | No packets lost, no silence. Windows reported 3 glitches |
 | Simulated clocks 100 ppm apart, 10 minutes each way | Every sample correct |
 
