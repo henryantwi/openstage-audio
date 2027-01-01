@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use cpal::{FromSample, Sample};
+use dasp_sample::{FromSample, Sample};
 use osa_recorder::Stats;
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -131,6 +131,12 @@ impl QueueWriter {
             .fetch_add(accepted as u64, Relaxed);
         self.stats.dropped_frames.fetch_add(lost, Relaxed);
     }
+
+    /// Notes that the device itself missed this many frames.
+    pub fn skip(&mut self, frames: u64) {
+        self.lost += frames;
+        self.stats.dropped_frames.fetch_add(frames, Relaxed);
+    }
 }
 
 impl QueueReader {
@@ -138,6 +144,11 @@ impl QueueReader {
     pub fn waiting(&self) -> usize {
         let partial = self.filled % self.block.len();
         (self.samples.slots() + partial) / self.channels
+    }
+
+    /// Frames in each block that `read` returns.
+    pub fn block_frames(&self) -> usize {
+        self.block.len() / self.channels
     }
 
     /// The most frames the device has delivered at a time so far.
@@ -207,7 +218,7 @@ impl QueueReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cpal::I24;
+    use dasp_sample::I24;
     use osa_test_signal::tone;
 
     const CHANNELS: usize = 3;
@@ -315,6 +326,21 @@ mod tests {
                 assert!(written - position < BLOCK as u64);
                 assert_eq!(lost > 0, stall * size > 1000 - size, "{size} {stall}");
             }
+        }
+    }
+
+    #[test]
+    fn audio_the_device_missed_leaves_a_gap_of_the_same_length() {
+        for missed in [1, 47, 48, 100, 9_600] {
+            let stats = Arc::new(Stats::new(CHANNELS));
+            let (mut writer, mut reader) = queue(CHANNELS, 1000, BLOCK, &stats);
+            writer.push(&frames(0..64));
+            writer.skip(missed);
+            writer.push(&frames(64 + missed..264 + missed));
+            let mut position = 0;
+            let (silent, skipped) = drain(&mut reader, &mut position);
+            assert_eq!(silent + skipped, missed);
+            assert!(264 + missed - position < BLOCK as u64);
         }
     }
 

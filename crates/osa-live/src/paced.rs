@@ -1,45 +1,6 @@
-//! Where the audio to send comes from.
-
 use std::time::Duration;
 
-use osa_input::{Piece, QueueReader};
-use osa_test_signal::tone;
-
-use crate::{FRAMES, SAMPLE_RATE};
-
-pub enum Source {
-    Tones(Tones),
-    Device(Paced),
-}
-
-impl Source {
-    /// Call this once per block of time, then `read` until it returns None.
-    pub fn tick(&mut self) {
-        match self {
-            Self::Tones(tones) => tones.ready = true,
-            Self::Device(device) => device.tick(),
-        }
-    }
-
-    /// Sending may run this late before the ticks that were missed are left out.
-    pub fn max_lag(&self) -> Duration {
-        match self {
-            // After a longer pause, skip ahead instead of sending a burst.
-            Self::Tones(_) => Duration::from_millis(100),
-            // The queue keeps what was missed, and one tick sends all of it. More
-            // ticks would send the rest too early.
-            Self::Device(_) => Duration::from_millis(2),
-        }
-    }
-
-    /// The next piece to send now.
-    pub fn read(&mut self) -> Option<Piece<'_>> {
-        match self {
-            Self::Tones(tones) => tones.read(),
-            Self::Device(device) => device.read(),
-        }
-    }
-}
+use crate::{Piece, QueueReader, Source};
 
 /// Audio captured by a device, spread out evenly.
 ///
@@ -56,15 +17,23 @@ impl Paced {
     pub fn new(reader: QueueReader) -> Self {
         Self { reader, allowed: 0 }
     }
+}
 
+impl Source for Paced {
     /// One block per tick, but more if there is more waiting than the device
     /// delivers at a time: this computer was busy, or the device's clock is a
     /// little faster than ours. If it is slower, some ticks have nothing to send.
     fn tick(&mut self) {
-        let frames = usize::from(FRAMES);
+        let frames = self.reader.block_frames();
         let normal = self.reader.burst().div_ceil(frames) + 1;
         let waiting = self.reader.waiting() / frames;
         self.allowed = waiting.saturating_sub(normal).max(1);
+    }
+
+    fn max_lag(&self) -> Duration {
+        // The queue keeps what was missed, and one tick sends all of it. More
+        // ticks would send the rest too early.
+        Duration::from_millis(2)
     }
 
     fn read(&mut self) -> Option<Piece<'_>> {
@@ -79,50 +48,19 @@ impl Paced {
     }
 }
 
-/// A different test tone on each channel, which the receiver can check exactly.
-pub struct Tones {
-    channels: usize,
-    frame: u64,
-    ready: bool,
-    block: Vec<i32>,
-}
-
-impl Tones {
-    pub fn new(channels: usize) -> Self {
-        Self {
-            channels,
-            frame: 0,
-            ready: false,
-            block: Vec::with_capacity(usize::from(FRAMES) * channels),
-        }
-    }
-
-    fn read(&mut self) -> Option<Piece<'_>> {
-        if !std::mem::take(&mut self.ready) {
-            return None;
-        }
-        let frames = self.frame..self.frame + u64::from(FRAMES);
-        self.frame = frames.end;
-        self.block.clear();
-        for frame in frames {
-            let samples = (0..self.channels).map(|ch| tone(ch, frame, SAMPLE_RATE));
-            self.block.extend(samples);
-        }
-        Some(Piece::Audio(&self.block))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use osa_input::{Stats, queue};
+    use crate::{Stats, queue};
     use std::sync::Arc;
+
+    const FRAMES: usize = 48;
 
     /// Runs a device for a minute, with its clock `ppm` off, and returns how many
     /// milliseconds after its capture each block goes out: at least and at most.
     fn delays(burst: usize, ppm: f64, stall: std::ops::Range<u64>) -> (f64, f64) {
-        let (mut writer, reader) = queue(1, 24_000, FRAMES.into(), &Arc::new(Stats::new(1)));
-        let mut source = Source::Device(Paced::new(reader));
+        let (mut writer, reader) = queue(1, 24_000, FRAMES, &Arc::new(Stats::new(1)));
+        let mut source = Paced::new(reader);
         let device_ms = 48.0 * (1.0 + ppm * 1e-6);
         // Until the device's next buffer, a short stall looks like normal waiting.
         let settled = stall.end + burst as u64 / 48 + 5;

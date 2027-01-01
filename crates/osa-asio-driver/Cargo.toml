@@ -12,11 +12,10 @@ name = "osa_asio"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+osa-live = { path = "../osa-live" }
 osa-protocol = { path = "../osa-protocol" }
 osa-test-signal = { path = "../osa-test-signal" }
 osa-transport = { path = "../osa-transport" }
-rtrb = "0.4"
-socket2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

@@ -23,3 +23,5 @@ pub use sender::StreamSender;
 
 /// The UDP port OSA uses unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_800;
+/// The UDP port for a DAW's mix. It differs, so that one computer can receive both.
+pub const MIX_PORT: u16 = 47_801;

@@ -2,7 +2,8 @@
 //!
 //! A DAW finds the driver in the registry, loads this DLL and talks to it
 //! through the `IASIO` interface. Its 48 inputs carry audio received over the
-//! network, or a different test tone each if the settings file asks for that.
+//! network, or a different test tone each if the settings file asks for that. Its 2
+//! outputs can be sent to another computer.
 
 #![cfg(windows)]
 // The linker suggests hiding the DLL entry points from import libraries. It is
@@ -14,9 +15,10 @@ compile_error!("32-bit ASIO uses a calling convention this driver does not suppo
 
 pub mod abi;
 mod engine;
-mod network;
+mod mix;
 mod registry;
 mod settings;
+mod status;
 
 use std::ffi::{c_char, c_void};
 use std::ptr::null_mut;

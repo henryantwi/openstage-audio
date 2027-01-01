@@ -1,14 +1,11 @@
 //! Sends audio to an OSA receiver: every input channel of an audio device, or test
 //! tones that the receiver can check exactly.
 
-mod source;
-mod stream;
+mod tones;
 
 use std::error::Error;
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{IsTerminal, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -16,14 +13,15 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::DeviceTrait;
 use cpal::{FromSample, I24, SizedSample};
-use osa_input::{
-    QueueReader, Stats, choose_config, describe, find_device, listen, meter_rows, queue,
+use osa_input::{choose_config, describe, find_device, listen, meter_rows};
+use osa_live::{
+    Job, Paced, QueueReader, SendStats, Source, Stats, Totals, device_id, open_socket, queue,
+    random_id, send,
 };
 use osa_protocol::SampleFormat;
 use osa_transport::{DEFAULT_PORT, StreamConfig, stay_awake};
 
-use source::{Paced, Source, Tones};
-use stream::{Job, Problems, Totals};
+use tones::Tones;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -35,6 +33,8 @@ const FRAMES: u16 = 48;
 /// since receivers never hold audio for longer than that.
 const QUEUE_FRAMES: usize = SAMPLE_RATE as usize / 2;
 const MAX_CHANNELS: u16 = 256;
+/// A device that has given no audio for this long has stopped.
+const DEVICE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "\
 Sends every input channel of an audio device to an OSA receiver.
@@ -117,28 +117,6 @@ fn resolve(text: &str) -> Result<SocketAddr> {
     found.ok_or_else(|| format!("no address found for {text}").into())
 }
 
-/// A random number from the operating system's seed, which is enough for IDs.
-fn random_id() -> u64 {
-    RandomState::new().build_hasher().finish()
-}
-
-/// This computer's permanent ID, chosen the first time it is needed.
-fn device_id() -> Result<u64> {
-    let settings = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("HOME"));
-    let folder = PathBuf::from(settings.ok_or("no folder for settings was found")?);
-    let folder = folder.join("OpenStage Audio");
-    let file = folder.join("device-id.txt");
-    if let Ok(text) = std::fs::read_to_string(&file)
-        && let Ok(id) = u64::from_str_radix(text.trim(), 16)
-    {
-        return Ok(id);
-    }
-    let id = random_id();
-    std::fs::create_dir_all(&folder)?;
-    std::fs::write(&file, format!("{id:016x}\n"))?;
-    Ok(id)
-}
-
 /// A device that is being captured. It stops when this is dropped.
 struct Capture {
     _stream: cpal::Stream,
@@ -204,7 +182,7 @@ impl Capture {
     }
 
     /// Shows levels until sending ends or the device fails.
-    fn watch(&self, problems: &Problems, ended: impl Fn() -> bool) {
+    fn watch(&self, sending: &SendStats, ended: impl Fn() -> bool) {
         let started = Instant::now();
         let live = std::io::stdout().is_terminal();
         let mut drawn = false;
@@ -221,7 +199,7 @@ impl Capture {
             for row in rows {
                 println!("\x1b[2K{row}");
             }
-            let failed = problems.failed.load(Relaxed);
+            let failed = sending.failed.load(Relaxed);
             let mut trouble = String::new();
             if failed > failed_before {
                 trouble += "NETWORK DOWN, ";
@@ -287,9 +265,9 @@ fn run() -> Result<()> {
     })?;
     stay_awake();
 
-    let socket = stream::open_socket(options.target)?;
+    let socket = open_socket(options.target)?;
     let device_id = device_id()?;
-    let (capture, source, channels) = match &options.device {
+    let (capture, source, channels): (_, Box<dyn Source + Send>, _) = match &options.device {
         Some(name) => {
             let (capture, reader) = Capture::start(name, &options)?;
             let channels = capture.channels;
@@ -297,7 +275,7 @@ fn run() -> Result<()> {
                 "Sending {channels} channels from {} to {} (Ctrl+C to stop)",
                 capture.name, options.target
             );
-            (Some(capture), Source::Device(Paced::new(reader)), channels)
+            (Some(capture), Box::new(Paced::new(reader)), channels)
         }
         None => {
             let channels = options.channels.unwrap_or(48);
@@ -306,7 +284,7 @@ fn run() -> Result<()> {
                 options.target
             );
             let tones = Tones::new(channels.into());
-            (None, Source::Tones(tones), channels)
+            (None, Box::new(tones), channels)
         }
     };
     let job = Job {
@@ -326,16 +304,17 @@ fn run() -> Result<()> {
             None => u64::MAX,
         },
         resend: options.resend,
+        source_timeout: Some(DEVICE_TIMEOUT),
     };
 
     // Sending has a thread of its own, because writing to a console can block.
-    let problems = Arc::new(Problems::default());
+    let stats = Arc::new(SendStats::default());
     let sending = {
-        let (problems, quit) = (Arc::clone(&problems), Arc::clone(&quit));
-        std::thread::spawn(move || stream::run(source, &job, &problems, &quit))
+        let (stats, quit) = (Arc::clone(&stats), Arc::clone(&quit));
+        std::thread::spawn(move || send(source, &job, &stats, &quit))
     };
     if let Some(capture) = &capture {
-        capture.watch(&problems, || sending.is_finished());
+        capture.watch(&stats, || sending.is_finished());
         quit.store(true, Relaxed);
     }
     let totals = sending.join().expect("the sending thread panicked")?;
@@ -343,7 +322,7 @@ fn run() -> Result<()> {
     if let Some(capture) = &capture {
         capture.report();
     }
-    report(&totals, &problems, options.resend);
+    report(&totals, &stats, options.resend);
     if let Some(err) = capture.as_ref().and_then(|capture| capture.fatal.get()) {
         // Said now, because closing a driver whose device has gone can take a while.
         eprintln!("The audio device stopped. Closing it.");
@@ -355,32 +334,30 @@ fn run() -> Result<()> {
     }
     match totals.last_error {
         Some(err) => {
-            let failed = problems.failed.load(Relaxed);
+            let failed = stats.failed.load(Relaxed);
             Err(format!("{failed} packets could not be sent: {err}").into())
         }
         None => Ok(()),
     }
 }
 
-fn report(totals: &Totals, problems: &Problems, resend: bool) {
-    let pauses = problems.pauses.load(Relaxed);
+fn report(totals: &Totals, stats: &SendStats, resend: bool) {
+    let pauses = stats.pauses.load(Relaxed);
+    let bad_requests = stats.bad_requests.load(Relaxed);
     println!(
         "Sent {} packets in {:.1} s ({:.1} Mbit/s)",
-        totals.packets,
+        stats.packets.load(Relaxed),
         totals.seconds,
         totals.bytes as f64 * 8.0 / totals.seconds / 1e6
     );
     if resend {
         println!(
             "Sent {} of them again, because the receiver asked",
-            totals.resent
+            stats.resent.load(Relaxed)
         );
     }
-    if totals.bad_requests > 0 {
-        println!(
-            "Ignored {} packets that were not valid requests for this stream",
-            totals.bad_requests
-        );
+    if bad_requests > 0 {
+        println!("Ignored {bad_requests} packets that were not valid requests for this stream");
     }
     if pauses > 0 {
         println!("This computer paused the sender {pauses} times for over 100 ms");

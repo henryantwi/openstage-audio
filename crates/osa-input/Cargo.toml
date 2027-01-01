@@ -1,6 +1,6 @@
 [package]
 name = "osa-input"
-description = "Finds audio devices, and hands their audio from the real-time callback to a sender"
+description = "Finds and opens audio input devices, and shows their levels"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,8 +13,5 @@ asio = ["cpal/asio"]
 
 [dependencies]
 cpal = "0.18.2"
+osa-live = { path = "../osa-live" }
 osa-recorder = { path = "../osa-recorder" }
-rtrb = "0.4"
-
-[dev-dependencies]
-osa-test-signal = { path = "../osa-test-signal" }

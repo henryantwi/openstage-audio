@@ -593,11 +593,10 @@ dependencies = [
 name = "osa-asio-driver"
 version = "0.1.0"
 dependencies = [
+ "osa-live",
  "osa-protocol",
  "osa-test-signal",
  "osa-transport",
- "rtrb",
- "socket2",
  "windows-sys 0.61.2",
  "winreg",
 ]
@@ -626,9 +625,32 @@ name = "osa-input"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "osa-live",
+ "osa-recorder",
+]
+
+[[package]]
+name = "osa-listen"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "osa-live",
+ "osa-protocol",
+ "osa-transport",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "osa-live"
+version = "0.1.0"
+dependencies = [
+ "dasp_sample",
+ "osa-protocol",
  "osa-recorder",
  "osa-test-signal",
+ "osa-transport",
  "rtrb",
+ "socket2",
 ]
 
 [[package]]
@@ -640,6 +662,7 @@ name = "osa-receive"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
+ "osa-live",
  "osa-protocol",
  "osa-recorder",
  "osa-test-signal",
@@ -664,6 +687,7 @@ dependencies = [
  "cpal",
  "ctrlc",
  "osa-input",
+ "osa-live",
  "osa-protocol",
  "osa-test-signal",
  "osa-transport",

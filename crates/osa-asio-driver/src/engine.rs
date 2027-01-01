@@ -10,16 +10,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use osa_live::{Feed, QueueWriter, ReceiveConfig, Receiver};
 use osa_test_signal::tone;
 use osa_transport::prioritise_thread;
 use windows_sys::Win32::Media::timeGetTime;
 
 use crate::abi::*;
-use crate::network::{Feed, Network};
+use crate::mix::MixSender;
 use crate::settings::{Settings, Source, write_status};
+use crate::status::Reporter;
 
 pub const INPUTS: usize = 48;
-/// Accepted and discarded for now. Many DAWs expect a stereo output.
+/// The DAW's stereo mix.
 pub const OUTPUTS: usize = 2;
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Buffer sizes are powers of two within this range.
@@ -38,9 +40,8 @@ const TONE_PERIOD: u64 = SAMPLE_RATE as u64 / 100;
 struct Buffers {
     memory: Box<[UnsafeCell<i32>]>,
     frames: usize,
-    /// The input channel each block of `memory` belongs to, or None for outputs.
-    channels: Vec<Option<usize>>,
-    active: Vec<(bool, i32)>,
+    /// Whether each block of `memory` is an input, and for which channel.
+    channels: Vec<(bool, usize)>,
     callbacks: Callbacks,
     time_info: bool,
 }
@@ -66,8 +67,48 @@ struct Position {
 struct Running {
     thread: JoinHandle<()>,
     quit: Arc<AtomicBool>,
-    /// Receives until it is dropped.
-    _network: Option<Network>,
+    _links: Links,
+}
+
+/// Everything that runs besides the audio thread. Each part stops when dropped, in
+/// this order, so that the last status is complete.
+struct Links {
+    _receiver: Option<Receiver>,
+    _mix: Option<MixSender>,
+    _reporter: Reporter,
+}
+
+/// The audio thread's ends of the links.
+struct Ends {
+    /// Without it, the inputs play test tones.
+    feed: Option<Feed>,
+    /// Without it, what the DAW plays is thrown away.
+    mix: Option<QueueWriter>,
+}
+
+fn link(settings: &Settings, buffer_frames: usize) -> Result<(Links, Ends), String> {
+    let (receiver, feed) = match settings.source {
+        Source::Tones => None,
+        Source::Network => Some(Receiver::start(ReceiveConfig {
+            port: settings.port,
+            from: settings.from,
+            channels: INPUTS,
+            sample_rate: SAMPLE_RATE,
+            delay: Duration::from_millis(settings.delay_ms.into()),
+            // The DAW takes a whole buffer at once.
+            block: Duration::from_secs_f64(buffer_frames as f64 / f64::from(SAMPLE_RATE)),
+        })?),
+    }
+    .unzip();
+    let (sender, mix) = settings.send_to.map(MixSender::start).transpose()?.unzip();
+    let received = receiver.as_ref().map(|receiver| receiver.stats().clone());
+    let reporter = Reporter::start(*settings, received, sender.as_ref())?;
+    let links = Links {
+        _receiver: receiver,
+        _mix: sender,
+        _reporter: reporter,
+    };
+    Ok((links, Ends { feed, mix }))
 }
 
 #[derive(Default)]
@@ -130,7 +171,8 @@ impl Engine {
     pub fn is_active(&self, is_input: bool, channel: i32) -> bool {
         let state = self.state();
         let buffers = state.buffers.as_ref();
-        buffers.is_some_and(|b| b.active.contains(&(is_input, channel)))
+        usize::try_from(channel)
+            .is_ok_and(|channel| buffers.is_some_and(|b| b.channels.contains(&(is_input, channel))))
     }
 
     /// Allocates a double buffer for each requested channel.
@@ -189,11 +231,7 @@ impl Engine {
             frames,
             channels: requests
                 .iter()
-                .map(|r| (r.is_input != 0).then_some(r.channel as usize))
-                .collect(),
-            active: requests
-                .iter()
-                .map(|r| (r.is_input != 0, r.channel))
+                .map(|r| (r.is_input != 0, r.channel as usize))
                 .collect(),
             callbacks,
             time_info,
@@ -229,12 +267,9 @@ impl Engine {
         let Some(buffers) = state.buffers.clone() else {
             return ASE_NOT_PRESENT;
         };
-        let (network, feed) = match state.settings.source {
-            Source::Tones => (None, None),
-            Source::Network => match Network::start(&state.settings, buffers.frames) {
-                Ok((network, feed)) => (Some(network), Some(feed)),
-                Err(problem) => return Self::fail(&mut state, problem),
-            },
+        let (links, ends) = match link(&state.settings, buffers.frames) {
+            Ok(linked) => linked,
+            Err(problem) => return Self::fail(&mut state, problem),
         };
         self.position.frames.store(0, Release);
         self.position.nanoseconds.store(0, Release);
@@ -243,13 +278,13 @@ impl Engine {
         let position = Arc::clone(&self.position);
         let spawned = std::thread::Builder::new()
             .name("OpenStage Audio".into())
-            .spawn(move || run(&buffers, &position, &thread_quit, feed));
+            .spawn(move || run(&buffers, &position, &thread_quit, ends));
         match spawned {
             Ok(thread) => {
                 state.running = Some(Running {
                     thread,
                     quit,
-                    _network: network,
+                    _links: links,
                 });
                 ASE_OK
             }
@@ -264,7 +299,7 @@ impl Engine {
         if let Some(Running {
             thread,
             quit,
-            _network,
+            _links,
         }) = running
         {
             quit.store(true, Release);
@@ -284,12 +319,12 @@ impl Drop for Engine {
 }
 
 /// The audio thread. It stands in for a sound card's interrupt.
-///
-/// Without a network feed, it plays test tones.
-fn run(buffers: &Buffers, position: &Position, quit: &AtomicBool, mut feed: Option<Feed>) {
+fn run(buffers: &Buffers, position: &Position, quit: &AtomicBool, ends: Ends) {
     prioritise_thread();
 
+    let Ends { mut feed, mut mix } = ends;
     let mut audio = vec![0; buffers.frames * INPUTS];
+    let mut played = vec![0; buffers.frames * OUTPUTS];
     let buffer_seconds = buffers.frames as f64 / f64::from(SAMPLE_RATE);
     let mut due = Instant::now();
     let mut frame = 0_u64;
@@ -300,7 +335,9 @@ fn run(buffers: &Buffers, position: &Position, quit: &AtomicBool, mut feed: Opti
         let speed = feed.as_ref().map_or(1.0, Feed::speed);
         due += Duration::from_secs_f64(buffer_seconds / speed);
         let now = Instant::now();
+        let mut missed = 0;
         if now > due + MAX_LAG {
+            missed = ((now - due).as_secs_f64() * f64::from(SAMPLE_RATE)) as u64;
             due = now;
         } else {
             std::thread::sleep(due.saturating_duration_since(now));
@@ -314,6 +351,17 @@ fn run(buffers: &Buffers, position: &Position, quit: &AtomicBool, mut feed: Opti
             Some(feed) => feed.render(due, &mut audio),
         }
         copy_to_inputs(buffers, half, &audio);
+        if let Some(mix) = &mut mix {
+            // The host had until now to fill the other half.
+            if frame > 0 {
+                take_outputs(buffers, half ^ 1, &mut played);
+                mix.push(&played);
+            }
+            // Keeps what follows at the right time, as the listener's clock went on.
+            if missed > 0 {
+                mix.skip(missed);
+            }
+        }
         // SAFETY: a plain system call. ASIO defines system time by this clock.
         let nanoseconds = u64::from(unsafe { timeGetTime() }) * 1_000_000;
         position.frames.store(frame, Release);
@@ -339,13 +387,31 @@ fn fill_with_tones(audio: &mut [i32], first_frame: u64) {
 /// Splits interleaved audio into the host's buffers, one per channel.
 fn copy_to_inputs(buffers: &Buffers, half: usize, audio: &[i32]) {
     let frames = audio.as_chunks::<INPUTS>().0;
-    for (slot, channel) in buffers.channels.iter().enumerate() {
-        let Some(channel) = *channel else { continue };
+    for (slot, &(is_input, channel)) in buffers.channels.iter().enumerate() {
+        if !is_input {
+            continue;
+        }
         let memory = buffers.half(slot, half);
         for (i, frame) in frames.iter().enumerate() {
             // SAFETY: `audio` holds as many frames as this half does, and the
             // host is not using this half now.
             unsafe { memory.add(i).write(frame[channel]) };
+        }
+    }
+}
+
+/// Interleaves what the host played, and clears it, so that a host that skips a
+/// buffer is silent instead of repeating itself. Outputs it does not use are silent.
+fn take_outputs(buffers: &Buffers, half: usize, audio: &mut [i32]) {
+    audio.fill(0);
+    for (slot, &(is_input, channel)) in buffers.channels.iter().enumerate() {
+        if is_input {
+            continue;
+        }
+        let memory = buffers.half(slot, half);
+        for (i, frame) in audio.as_chunks_mut::<OUTPUTS>().0.iter_mut().enumerate() {
+            // SAFETY: as in `copy_to_inputs`.
+            frame[channel] = unsafe { memory.add(i).replace(0) };
         }
     }
 }

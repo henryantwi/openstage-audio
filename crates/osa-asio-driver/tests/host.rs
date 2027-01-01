@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use osa_asio::abi::*;
 use osa_asio::{CLSID, DRIVER_NAME};
-use osa_protocol::SampleFormat;
+use osa_protocol::{MediaPacket, ResendRequest, SampleFormat, SequenceRange};
 use osa_test_signal::tone;
 use osa_transport::{StreamConfig, StreamSender, prioritise_thread};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -75,6 +75,7 @@ fn load_driver() -> Driver {
 /// What the callbacks saw. ASIO callbacks carry no context, so it is global.
 struct Seen {
     slots: Vec<(usize, [usize; 2])>, // channel and buffer addresses
+    outputs: Vec<(usize, [usize; 2])>,
     frames: usize,
     recorded: Vec<Vec<i32>>,
     halves: Vec<i32>,
@@ -84,6 +85,8 @@ struct Seen {
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicPtr<Object> = AtomicPtr::new(null_mut());
+/// The callback that takes much too long, counting from 1, or 0 for none.
+static SLOW_CALL: AtomicUsize = AtomicUsize::new(0);
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// Runs one test at a time, with its own driver settings.
@@ -110,8 +113,15 @@ fn status(name: &str) -> f64 {
     number.unwrap().parse().unwrap()
 }
 
+/// What the pretend DAW plays on an output.
+fn mix_tone(output: usize, frame: u64) -> i32 {
+    tone(output + 6, frame, 48_000)
+}
+
 fn on_buffer(half: i32) {
-    CALLS.fetch_add(1, SeqCst);
+    if CALLS.fetch_add(1, SeqCst) + 1 == SLOW_CALL.load(SeqCst) {
+        std::thread::sleep(Duration::from_millis(400));
+    }
     // Hosts query the driver from the callback, so that must never deadlock.
     let driver = std::mem::ManuallyDrop::new(Driver(ACTIVE.load(SeqCst)));
     let mut position = Split64::default();
@@ -131,6 +141,13 @@ fn on_buffer(half: i32) {
         let buffer = buffers[half as usize] as *const i32;
         let samples = unsafe { std::slice::from_raw_parts(buffer, seen.frames) };
         seen.recorded[slot].extend_from_slice(samples);
+    }
+    for &(channel, buffers) in &seen.outputs {
+        let buffer = buffers[half as usize] as *mut i32;
+        let samples = unsafe { std::slice::from_raw_parts_mut(buffer, seen.frames) };
+        for (frame, sample) in (u64::from(position)..).zip(samples) {
+            *sample = mix_tone(channel, frame);
+        }
     }
 }
 
@@ -176,13 +193,23 @@ fn callbacks(time_info: bool) -> Callbacks {
 }
 
 fn open(driver: &Driver, inputs: &[usize], frames: usize, time_info: bool) -> i32 {
+    open_with(driver, inputs, &[0, 1], frames, time_info)
+}
+
+fn open_with(
+    driver: &Driver,
+    inputs: &[usize],
+    outputs: &[usize],
+    frames: usize,
+    time_info: bool,
+) -> i32 {
     let request = |is_input, channel| BufferInfo {
         is_input,
         channel,
         buffers: [null_mut(); 2],
     };
     let mut infos: Vec<_> = inputs.iter().map(|&ch| request(1, ch as i32)).collect();
-    infos.extend([request(0, 0), request(0, 1)]);
+    infos.extend(outputs.iter().map(|&ch| request(0, ch as i32)));
     let mut callbacks = callbacks(time_info);
     let (count, size) = (infos.len() as i32, frames as i32);
     let result = call!(
@@ -195,12 +222,18 @@ fn open(driver: &Driver, inputs: &[usize], frames: usize, time_info: bool) -> i3
     );
     ACTIVE.store(driver.0, SeqCst);
     CALLS.store(0, SeqCst);
-    let slots = inputs.iter().zip(&infos).map(|(&channel, info)| {
-        let buffers = info.buffers;
-        (channel, buffers.map(|b| b as usize))
-    });
+    let mut slots: Vec<_> = inputs.iter().chain(outputs).zip(&infos).collect();
+    let outputs = slots.split_off(inputs.len());
+    let addresses = |slots: Vec<(&usize, &BufferInfo)>| {
+        let slots = slots.into_iter().map(|(&channel, info)| {
+            let buffers = info.buffers;
+            (channel, buffers.map(|b| b as usize))
+        });
+        slots.collect()
+    };
     *SEEN.lock().unwrap() = Some(Seen {
-        slots: slots.collect(),
+        slots: addresses(slots),
+        outputs: addresses(outputs),
         frames,
         recorded: vec![Vec::new(); inputs.len()],
         halves: Vec::new(),
@@ -472,6 +505,144 @@ fn dropouts_on_the_network_are_repaired_before_they_are_heard() {
 #[ignore = "takes three minutes"]
 fn a_faster_sender_is_followed_without_a_break() {
     play_live(180, 300.0, true, &[0, 47]);
+}
+
+/// Runs a driver that sends its outputs here, and returns the packets, with the
+/// milliseconds at which each arrived. Asks for one of them again. The DAW hangs in
+/// its callback number `slow_call`, if that is not 0.
+fn record_mix(
+    outputs: &[usize],
+    frames: usize,
+    seconds: u64,
+    slow_call: usize,
+) -> Vec<(u64, Vec<u8>)> {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(700)))
+        .unwrap();
+    let address = socket.local_addr().unwrap();
+    let _guard = exclusive(&format!("source = tones\nsend_to = {address}"));
+    // Only while holding the lock, because every test shares it.
+    SLOW_CALL.store(slow_call, SeqCst);
+    let driver = load_driver();
+    assert_eq!(open_with(&driver, &[0], outputs, frames, true), ASE_OK);
+    let started = Instant::now();
+    assert_eq!(call!(driver, start), ASE_OK);
+    let mut packets = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_secs(seconds));
+            // Not through `driver`, which belongs to the other thread.
+            let driver = std::mem::ManuallyDrop::new(Driver(ACTIVE.load(SeqCst)));
+            assert_eq!(call!(driver, stop), ASE_OK);
+        });
+        let mut bytes = [0; 1452];
+        while let Ok((length, sender)) = socket.recv_from(&mut bytes) {
+            packets.push((
+                started.elapsed().as_millis() as u64,
+                bytes[..length].to_vec(),
+            ));
+            if packets.len() == 500 {
+                let wanted = MediaPacket::parse(&packets[400].1).unwrap().header;
+                let range = SequenceRange {
+                    first: wanted.sequence,
+                    count: 1,
+                };
+                let mut request = [0; 1452];
+                let length = ResendRequest::encode(
+                    wanted.device_id,
+                    wanted.session_id,
+                    wanted.stream_id,
+                    &[range],
+                    &mut request,
+                );
+                socket.send_to(&request[..length.unwrap()], sender).unwrap();
+            }
+        }
+    });
+    SLOW_CALL.store(0, SeqCst);
+    assert_eq!(status("Mix packets sent"), packets.len() as f64 - 1.0);
+    assert_eq!(status("Mix packets sent again"), 1.0);
+    assert_eq!(status("Mix packets that could not be sent"), 0.0);
+    packets
+}
+
+/// Checks that packets are for an unbroken stretch of time, starting at `next`, and
+/// hold what the DAW played, `shift` frames later than it did.
+fn check_mix(packets: &[(u64, Vec<u8>)], outputs: &[usize], mut next: u64, shift: u64) {
+    for (_, bytes) in packets {
+        let packet = MediaPacket::parse(bytes).unwrap();
+        let header = packet.header;
+        assert_eq!((header.total_channels, header.channels), (2, 2));
+        assert_eq!((header.sample_rate, header.stream_id), (48_000, 1));
+        if !header.resent {
+            assert_eq!(header.timestamp, next);
+            next += u64::from(header.frames);
+        }
+        for (n, sample) in packet.samples().enumerate() {
+            let (frame, output) = (header.timestamp + n as u64 / 2, n % 2);
+            let expected = if outputs.contains(&output) {
+                mix_tone(output, frame - shift) & !0xFF
+            } else {
+                0
+            };
+            assert_eq!(sample, expected, "output {output}, frame {frame}");
+        }
+    }
+}
+
+#[test]
+fn the_mix_is_sent_exactly_as_the_daw_plays_it() {
+    for frames in [64, 256, 2048] {
+        let packets = record_mix(&[0, 1], frames, 2, 0);
+        assert!(packets.len() > 1800, "{}", packets.len());
+        check_mix(&packets, &[0, 1], 0, 0);
+    }
+}
+
+#[test]
+fn an_output_that_the_daw_does_not_use_is_silent() {
+    for outputs in [&[1][..], &[]] {
+        let packets = record_mix(outputs, 256, 1, 0);
+        check_mix(&packets, outputs, 0, 0);
+    }
+}
+
+#[test]
+fn a_daw_that_hangs_leaves_a_gap_and_the_mix_stays_on_time() {
+    // The 200th buffer of 256 frames comes after about 1.07 seconds.
+    let packets = record_mix(&[0, 1], 256, 3, 200);
+    let time = |n: usize| {
+        let header = MediaPacket::parse(&packets[n].1).unwrap().header;
+        header.timestamp
+    };
+    let gaps: Vec<_> = (600..packets.len() - 1)
+        .filter(|&n| time(n + 1) != time(n) + 48)
+        .collect();
+    let [gap] = gaps[..] else {
+        panic!("gaps after packets {gaps:?}")
+    };
+    // The packets on both sides of the gap can be partly silent.
+    check_mix(&packets[..gap], &[0, 1], 0, 0);
+    let after = gap + 2;
+    let sample = |n: usize| {
+        let packet = MediaPacket::parse(&packets[after].1).unwrap();
+        packet.samples().nth(n * 2).unwrap()
+    };
+    let missed = time(gap + 1) - time(gap);
+    assert!((350 * 48..=402 * 48).contains(&missed), "{missed} frames");
+    let shift = (missed - 48..=missed + 48)
+        .find(|shift| {
+            (0..48).all(|n| sample(n) == mix_tone(0, time(after) + n as u64 - shift) & !0xFF)
+        })
+        .expect("the audio after the gap is wrong");
+    check_mix(&packets[after..], &[0, 1], time(after), shift);
+
+    // Whatever the wait, audio arrives as long after its time as before.
+    let delay = |n: usize| packets[n].0 as i64 - time(n) as i64 / 48;
+    let before = (0..gap).filter(|n| *n != 500).map(delay).min().unwrap();
+    let after = (after..packets.len()).map(delay).min().unwrap();
+    assert!((before - after).abs() <= 6, "{before} ms, then {after} ms");
 }
 
 #[test]

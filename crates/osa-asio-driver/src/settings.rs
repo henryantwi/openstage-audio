@@ -1,10 +1,10 @@
 //! The driver's settings file, which people edit by hand.
 
 use std::io::ErrorKind;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use osa_transport::DEFAULT_PORT;
+use osa_transport::{DEFAULT_PORT, MIX_PORT};
 
 /// Points to another settings file, mainly for tests.
 const OVERRIDE: &str = "OSA_SETTINGS";
@@ -25,6 +25,10 @@ port = 47800
 
 # To accept audio from one computer only, remove the # and put its address here.
 # from = 192.168.1.20
+
+# To send outputs 1 and 2 to a computer that runs osa-listen, remove the # and put
+# its address here.
+# send_to = 192.168.1.30
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +43,8 @@ pub struct Settings {
     pub delay_ms: u32,
     pub port: u16,
     pub from: Option<IpAddr>,
+    /// Where to send the DAW's outputs.
+    pub send_to: Option<SocketAddr>,
 }
 
 impl Default for Settings {
@@ -48,6 +54,7 @@ impl Default for Settings {
             delay_ms: 100,
             port: DEFAULT_PORT,
             from: None,
+            send_to: None,
         }
     }
 }
@@ -97,6 +104,10 @@ impl Settings {
             }
             "port" => self.port = value.parse().ok().filter(|&port| port != 0)?,
             "from" => self.from = Some(value.parse().ok()?),
+            "send_to" => {
+                let address = value.parse().map(|ip: IpAddr| (ip, MIX_PORT).into());
+                self.send_to = Some(address.or_else(|_| value.parse()).ok()?);
+            }
             _ => return None,
         }
         Some(())
@@ -150,20 +161,23 @@ mod tests {
 
     #[test]
     fn settings_are_read_and_mistakes_are_located() {
-        let text =
-            "\u{feff}source=tones\r\n\r\ndelay_ms = 20 # short\r\nport=5000\r\nfrom=10.0.0.2";
+        let text = "\u{feff}source=tones\r\n\r\ndelay_ms = 20 # short\r\nport=5000\r\nfrom=10.0.0.2\r\nsend_to=10.0.0.3";
         let expected = Settings {
             source: Source::Tones,
             delay_ms: 20,
             port: 5000,
             from: Some("10.0.0.2".parse().unwrap()),
+            send_to: Some("10.0.0.3:47801".parse().unwrap()),
         };
         assert_eq!(Settings::parse(text), Ok(expected));
+        let with_port = Settings::parse("send_to = 10.0.0.3:5001").unwrap();
+        assert_eq!(with_port.send_to, "10.0.0.3:5001".parse().ok());
         for bad in [
             "delay_ms = 2oo",
             "delay_ms = 501",
             "port = 0",
             "sauce = tones",
+            "send_to = studio",
             "x",
         ] {
             let message = Settings::parse(&format!("\n{bad}")).unwrap_err();

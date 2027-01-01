@@ -205,6 +205,33 @@ happened, all were in the first 0.02 seconds, while the device was starting. The
 were identical again, as in phase 1. The microphone has not been through the bad network since
 the change above; only test tones have.
 
+## Phase 7: the stereo mix
+
+The driver sends what the DAW plays on its 2 outputs, and `osa-listen` plays that on another
+computer. These tests ran on one computer. A small program stood in for the DAW, and played a
+different quiet sine on each output. Another recorded what `osa-listen` played, through the
+Windows feature that OBS uses to capture one program's audio. OBS itself has not been tried.
+
+| Test | Result |
+|---|---|
+| 30 seconds | Nothing lost, no breaks in the sound |
+| 35 seconds through a bad network, which threw away 8% of the packets | 3,147 packets lost, all recovered, no breaks |
+| 48 channels in and the mix out at once, with the DAW stopped for 4 seconds and started again | Both parts of 12 seconds without a break |
+
+Noise was about 80 dB below sines that were themselves at -60 dB, which is about the limit of
+24-bit audio.
+
+**This end has to change the speed of the audio.** The ASIO driver is its own clock, so it can
+follow the sender exactly. A sound card is not, so `osa-listen` resamples by a tiny amount. In
+these runs the speed stayed within 60 ppm of the original, a tenth of a hundredth of a semitone.
+In simulations with clocks up to 400 ppm apart, 3 minutes played without a break.
+
+**The mix leaves one buffer late.** The driver sends each buffer when it asks for the next one,
+because a DAW has until then to fill it.
+
+**A DAW that hangs leaves a gap.** After 200 ms the driver stops waiting to catch up. It notes
+how much time passed, so that the rest of the mix stays on time.
+
 ## Development machine
 
 | Item | Found |

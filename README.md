@@ -5,9 +5,14 @@ computer, over ordinary wired Ethernet:
 
     WING -> USB -> bridge laptop -> Ethernet -> receiver laptop -> DAW
 
-**Status:** phase 6. OSA can capture every input channel of an audio device, send it over a
-network, ask again for packets that get lost, and play what arrives through an ASIO device
-that DAWs can record from. It has not been tried with a WING, or for several hours.
+It can also carry the DAW's stereo mix to a third computer, for streaming:
+
+    DAW -> Ethernet -> streaming laptop -> OBS
+
+**Status:** phases 6 and 7. OSA can capture every input channel of an audio device, send it over
+a network, ask again for packets that get lost, and play what arrives through an ASIO device
+that DAWs can record from. That device can send the DAW's stereo mix to another computer. OSA
+has not been tried with a WING, with OBS, or for several hours.
 
 ## List your audio devices
 
@@ -51,7 +56,7 @@ long for Windows. Move the project somewhere shorter, such as `C:\dev\osa`.
 ## Install the OpenStage Audio device
 
 The driver gives a DAW 48 inputs at 48 kHz, which play the audio this computer receives.
-Its 2 outputs are silent.
+Its 2 outputs are for the DAW's stereo mix, which can go to another computer (see below).
 
 Build it, then install it from PowerShell running as administrator:
 
@@ -73,6 +78,7 @@ The DAW's ASIO configuration button opens the settings file, where you can chang
 | `delay_ms` | `100` | How long to hold audio before playing it, which is also about how long there is to replace lost packets, less one DAW buffer. Raise it if there are gaps |
 | `port` | `47800` | UDP port to receive on |
 | `from` | anyone | Only accept audio from this address |
+| `send_to` | nowhere | Send outputs 1 and 2 to this address, where `osa-listen` plays them |
 
 Reopen the audio device to apply changes. While the DAW runs, `status.txt` in the same
 folder (`%LOCALAPPDATA%\OpenStage Audio`) shows lost packets, gaps and the difference between
@@ -116,6 +122,33 @@ stops, `osa-send` ends with an error, and has to be started again.
 
 If nothing arrives, allow `osa-receive` through the receiving computer's firewall. The
 audio is not encrypted or authenticated, so only use a network you trust.
+
+## Send the DAW's mix to another computer
+
+`osa-listen` plays the mix on the computer that streams it:
+
+    cargo build --release -p osa-listen
+    ./target/release/osa-listen.exe
+
+Its window shows that computer's address. On the computer with the DAW, add the address to the
+driver's settings file, then reopen the audio device:
+
+    send_to = 192.168.1.30
+
+Everything that the DAW plays on outputs 1 and 2 now plays on the streaming computer. In OBS,
+add an "Application Audio Capture" source and choose `osa-listen`. Keep its window open, and do
+not capture the desktop audio too, or the mix is streamed twice.
+
+If the window keeps waiting, allow the mix through the streaming computer's firewall, from
+PowerShell running as administrator:
+
+    New-NetFirewallRule -DisplayName 'OpenStage Audio mix' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 47801 -RemoteAddress LocalSubnet
+
+`osa-listen` holds audio for 200 ms to leave time for repairs, so delay the video in OBS to
+match. Change that with `--delay`, and use `--device` to play somewhere other than the default
+output. If the sound output is unplugged, it keeps trying until there is one again.
+
+The mix only goes to one computer, and nothing in it goes back to the WING.
 
 ## Licence
 

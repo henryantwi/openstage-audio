@@ -32,7 +32,7 @@ A packet is a 52-byte header followed by audio.
 | 6 | 2 | Header length | Bytes before the audio. At least 52, and a multiple of 4 |
 | 8 | 8 | Device ID | Identifies the sending device. Chosen at random once, then kept |
 | 16 | 4 | Session ID | Chosen at random each time the stream starts |
-| 20 | 2 | Stream ID | Identifies a stream within the device |
+| 20 | 2 | Stream ID | Identifies a stream within the device. OSA uses 0 for a captured device, and 1 for a DAW's mix |
 | 22 | 2 | Flags | See below. Send 0 for undefined flags, ignore them on receipt |
 | 24 | 4 | Sequence number | Increases by 1 with each packet of the stream |
 | 28 | 4 | Sample rate | In Hz, from 8,000 to 384,000 |

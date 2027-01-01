@@ -14,7 +14,10 @@ asio = ["osa-input/asio"]
 cpal = "0.18.2"
 ctrlc = "3.5"
 osa-input = { path = "../../crates/osa-input" }
+osa-live = { path = "../../crates/osa-live" }
 osa-protocol = { path = "../../crates/osa-protocol" }
 osa-test-signal = { path = "../../crates/osa-test-signal" }
 osa-transport = { path = "../../crates/osa-transport" }
+
+[dev-dependencies]
 socket2 = "0.6"

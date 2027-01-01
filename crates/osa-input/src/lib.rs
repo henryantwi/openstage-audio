@@ -1,12 +1,9 @@
-//! Captures audio from a device: finding it, opening it, and passing what it records
-//! to another thread.
+//! Finds audio input devices, opens them, and shows their levels.
 
 mod device;
-mod queue;
 
 pub use device::{choose_config, describe, find_device, listen};
 pub use osa_recorder::Stats;
-pub use queue::{Piece, QueueReader, QueueWriter, queue};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -16,11 +13,7 @@ pub fn meter_rows(peaks: &[f32]) -> Vec<String> {
         .iter()
         .enumerate()
         .map(|(channel, &peak)| {
-            let level = if peak > 0.0 {
-                format!("{:.0}", 20.0 * peak.log10())
-            } else {
-                "-inf".to_owned()
-            };
+            let level = osa_live::decibels(peak);
             format!("{:>3}:{level:>5}", channel + 1)
         })
         .collect();

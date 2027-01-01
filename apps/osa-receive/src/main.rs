@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use osa_live::local_address;
 use osa_protocol::{Header, SampleFormat};
 use osa_recorder::{Feeder, I24, Pcm, Stats};
 use osa_test_signal::tone;
@@ -71,14 +72,6 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
         }
     }
     Ok(Some(options))
-}
-
-/// This computer's address on the network it uses by default.
-fn local_address() -> Option<IpAddr> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    // Connecting a UDP socket sends nothing. It only picks a route.
-    socket.connect("192.0.2.1:9").ok()?;
-    Some(socket.local_addr().ok()?.ip())
 }
 
 /// Feeds the WAV writer in the stream's own sample format.

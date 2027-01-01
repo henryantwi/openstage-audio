@@ -1,0 +1,20 @@
+[package]
+name = "osa-live"
+description = "Sends and receives live audio, with the sockets and threads that takes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The same sample types that CPAL uses.
+dasp_sample = "0.11"
+osa-protocol = { path = "../osa-protocol" }
+osa-recorder = { path = "../osa-recorder" }
+osa-transport = { path = "../osa-transport" }
+rtrb = "0.4"
+socket2 = "0.6"
+
+[dev-dependencies]
+osa-test-signal = { path = "../osa-test-signal" }
