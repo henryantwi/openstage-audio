@@ -2,6 +2,9 @@
 
 Deliberately independent of the Rust code, so each checks the other.
 """
+import hashlib
+import hmac
+import ipaddress
 import pathlib
 import struct
 
@@ -23,6 +26,48 @@ def resend_request(*, device, session, stream, ranges):
     header = struct.pack(">4sBBHQIHH", b"OSAP", 1, 2, 24, device, session, stream, 0)
     assert len(header) == 24
     return header + b"".join(struct.pack(">IHH", first, count, 0) for first, count in ranges)
+
+
+# A system code: 80 bits that every computer of a system shares.
+CODE = bytes(range(10))
+
+
+def hmac_sha256(key, text):
+    return hmac.new(key, text, hashlib.sha256).digest()
+
+
+KEY = hmac_sha256(CODE, b"OSA control 1")
+TAG = max(1, int.from_bytes(hmac_sha256(CODE, b"OSA tag 1")[:4], "big"))
+
+
+def sign(packet):
+    return packet + hmac_sha256(KEY, packet)[:16]
+
+
+def address(text):
+    ip, port = text.split(":")
+    return ipaddress.IPv4Address(ip).packed + struct.pack(">H", int(port))
+
+
+def announcement(*, device, run, at, flags, sources, sinks, revision, name, signed=True):
+    packet = (struct.pack(">4sBBHQII", b"OSAP", 1, 3, 40, device, TAG if signed else 0, run)
+              + address(at) + struct.pack(">HHHI", flags, sources, sinks, revision))
+    assert len(packet) == 40
+    packet += name.encode()
+    return sign(packet) if signed else packet + bytes(16)
+
+
+def control(kind, body=b"", *, counter, to_nonce=0x2222222222222222,
+            sender=0x0102030405060708, receiver=0xA0B0C0D0E0F00010):
+    packet = (struct.pack(">4sBBHQQIIQQ", b"OSAP", 1, 4, 64, sender, receiver, TAG, counter,
+                          0x1111111111111111, to_nonce)
+              + address("192.168.1.20:47802") + struct.pack(">H8x", kind))
+    assert len(packet) == 64
+    return sign(packet + body)
+
+
+def record(kind, body):
+    return struct.pack(">HH", kind, len(body)) + body
 
 
 STEREO = dict(
@@ -53,6 +98,33 @@ VECTORS = {
         device=1, session=2, stream=3, sequence=4, rate=96000, timestamp=5, total=1, first=0,
         channels=1, frames=2, fmt=1, samples=[256, -256], flags=0x8000,
         reserved=b"\x01\x02\x03", extra=b"newfield"),
+    # A computer with stream 0 and destination 1, which asks who else is there.
+    "announcement": announcement(
+        device=0x0102030405060708, run=0x55667788, at="192.168.1.20:47802", flags=1,
+        sources=0b01, sinks=0b10, revision=3, name="Bühne 1"),
+    # The same computer before it has a system code, when it closes.
+    "announcement-unsigned": announcement(
+        device=0x0102030405060708, run=0x55667788, at="192.168.1.20:47802", flags=2,
+        sources=0b01, sinks=0b10, revision=3, name="", signed=False),
+    "control-hello": control(1, counter=0, to_nonce=0),
+    "control-welcome": control(2, counter=0),
+    # Asks for stream 0 on behalf of destination 1.
+    "control-lease": control(3, struct.pack(">HHI", 0, 1, 0x55667788), counter=1),
+    "control-grant": control(4, struct.pack(
+        ">IHHHHIIHHI", 1, 0, 1, 0, 15, 0x11223344, 48000, 48, 1, 0x99AABBCC), counter=2),
+    "control-release": control(5, struct.pack(">HH", 0, 1), counter=3),
+    "control-get-state": control(6, counter=4),
+    # One record of each kind, and one of a kind that does not exist yet.
+    "control-state": control(7, struct.pack(">IHHI", 4, 3, 5, 0x99AABBCC)
+        + record(1, b"Stage")
+        + record(2, struct.pack(">HHHHI", 0, 48, 1, 0, 48000) + b"console")
+        + record(3, struct.pack(">HHHHIHHQ", 1, 2, 5, 2, 7, 1, 0, 0xA0B0C0D0E0F00010)
+                 + b"Studio")
+        + record(99, b"future")
+        + record(4, struct.pack(">HHQ", 0, 1, 0xA0B0C0D0E0F00010)), counter=5),
+    "control-connect": control(8, struct.pack(
+        ">HHIQHH", 1, 6, 7, 0xA0B0C0D0E0F00010, 0, 0) + b"Studio", counter=6),
+    "control-disconnect": control(8, struct.pack(">HHIQHH", 1, 0, 8, 0, 0, 0), counter=7),
 }
 
 if __name__ == "__main__":

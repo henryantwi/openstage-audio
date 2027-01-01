@@ -1,8 +1,9 @@
 #Requires -RunAsAdministrator
 # Installs or removes the OpenStage Audio ASIO driver. Close your DAW first.
 #
-# -AllowNetwork also lets audio through Windows Firewall: UDP port 47800, and only
-# from computers on the same local network. -Uninstall removes that rule too.
+# -AllowNetwork also lets other computers through Windows Firewall: UDP ports 47800 to
+# 47803, and only from the same local network. -Uninstall removes that rule too.
+# To do only that, on computers without a DAW, use allow-network.ps1.
 param(
     [string] $Dll,
     [switch] $AllowNetwork,
@@ -52,6 +53,6 @@ Invoke-Regsvr32 '/s'
 if ($AllowNetwork) {
     Remove-Rule
     New-NetFirewallRule -DisplayName $rule -Direction Inbound -Action Allow -Protocol UDP `
-        -LocalPort 47800 -RemoteAddress LocalSubnet | Out-Null
-    'Windows Firewall now lets in UDP port 47800 from the local network.'
+        -LocalPort 47800-47803 -RemoteAddress LocalSubnet | Out-Null
+    'Windows Firewall now lets in UDP ports 47800 to 47803 from the local network.'
 }
