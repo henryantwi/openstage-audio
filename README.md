@@ -216,6 +216,7 @@ ASIO is a trademark of Steinberg Media Technologies GmbH.
 
 ## Documents
 
+- [Installation guide](docs/install.md), for up to three computers
 - [Roadmap](docs/roadmap.md)
 - [Progress since the original brief](docs/progress.md)
 - [OSA Protocol specification](docs/protocol.md)
