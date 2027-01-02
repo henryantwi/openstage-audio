@@ -47,6 +47,20 @@ It has to follow these rules:
 Whoever can give instructions can change a show. So computers that share a system code only
 accept them from each other, and a computer can be locked during a show.
 
+## Releases on GitHub, later
+
+GitHub should test every change, and build the installer for each new version. People then get it
+from the Releases page, and do not have to build it. This can happen between any two phases. It
+needs:
+
+- **Tests that run on GitHub's computers.** Those may have no sound output, so some tests have to
+  be left out there.
+- **The ASIO SDK during the build**, in a way that its terms allow.
+- **A licence for the installer.** It contains code of the ASIO SDK, so it can only be given to
+  others under the GPLv3, or after signing Steinberg's agreement. The source code stays MIT or
+  Apache 2.0.
+- **A signature, if possible.** Without one, Windows warns everybody who downloads it.
+
 ## Known difficulties
 
 - **The Windows sound device needs a signed driver.** Windows only loads such a driver if
