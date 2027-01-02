@@ -1,0 +1,37 @@
+[package]
+name = "osa-setup"
+description = "Installs OpenStage Audio, updates it, and removes it again"
+version.workspace = true
+edition.workspace = true
+# The same as the windows, which it shares code with.
+rust-version = "1.95"
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+egui = "0.38"
+flate2 = "1"
+osa-asio-driver = { path = "../../crates/osa-asio-driver" }
+osa-desk = { path = "../../crates/osa-desk" }
+osa-desktop = { path = "../osa-desktop" }
+osa-live = { path = "../../crates/osa-live" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
