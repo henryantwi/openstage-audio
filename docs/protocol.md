@@ -13,8 +13,7 @@ Version 1 defines four packets, all sent over UDP:
 3. The **announcement** tells others that a program is running, and where.
 4. The **control packet** connects programs, and carries instructions.
 
-It does not yet define channel names, the patching of single channels, clock
-synchronization or encryption.
+It does not yet define clock synchronization or encryption.
 
 ## Conventions
 
@@ -482,7 +481,7 @@ Each record has a kind (2 bytes), the length of what follows (2 bytes), and then
 | 3 | Destination | Destination ID (2), channels (2), status (2), outcome (2), revision (4), flags (2, where 1 means locked), stream ID (2) and device ID (8) of the source or 0, name of its computer |
 | 4 | Listener | Stream ID (2), destination ID (2), device ID (8) of somebody who gets a stream |
 | 5 | Patch | Destination ID (2), and its patch, as in Connect |
-| 6 | Levels | 0 for a stream or 1 for a destination (2), its ID (2), and 1 byte for each channel |
+| 6 | Levels | 0 for a stream or 1 for a destination (2), its ID (2), and 1 byte for each of the first 256 channels |
 | 7 | Health | See below |
 | 8 | Program | Version (3 x 2), flags (2, where 1 means locked), revision of the channel names (4) |
 
@@ -505,7 +504,10 @@ complete silence.
 | 24 | 4 | Milliseconds of missing audio |
 | 28 | 4 | Jumps, where it could not go on smoothly |
 | 32 | 4 | Seconds played |
+| 36 | 2 | The shortest time that it can hold audio, in milliseconds |
+| 38 | 2 | Reserved |
 
+The last 4 bytes may be missing, which means that the shortest time is not known. So does 0.
 The counters start at 0 whenever the audio device of the destination does.
 
 The status of a destination is 0 if it is not connected, 1 while it looks for its source, 2

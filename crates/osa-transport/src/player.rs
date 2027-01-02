@@ -324,6 +324,8 @@ fn follow_clock(live: &mut Live, now: f64, rate: f64, delay: f64, stats: &Player
             live.bad_windows = 0;
             live.offset = fastest;
             live.position = None;
+            // If it jumps back, silence sounds better than hearing the same again.
+            live.played_until = live.played_until.max(position.min(live.end));
             stats.jumps.fetch_add(1, Relaxed);
         }
         return;

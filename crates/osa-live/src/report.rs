@@ -53,6 +53,7 @@ pub struct DestinationReport {
     /// Where the audio comes from.
     pub address: Option<String>,
     pub delay_ms: u16,
+    pub least_delay_ms: u16,
     pub adjustable: bool,
     /// For each channel, the channel of the source that it plays, or 0 for silence. Empty
     /// if each one plays the one with the same number.
@@ -88,11 +89,20 @@ fn folder() -> io::Result<PathBuf> {
 /// How a program on this computer is doing, or None if it does not run.
 pub fn running(program: &str) -> Option<Report> {
     let path = folder().ok()?.join(format!("{program}.json"));
-    let age = SystemTime::now().duration_since(std::fs::metadata(&path).ok()?.modified().ok()?);
-    if age.is_ok_and(|age| age > FRESH) {
+    let written = std::fs::metadata(&path).ok()?.modified().ok()?;
+    // If the clock was set back since, an old report comes from the future.
+    let age = SystemTime::now().duration_since(written);
+    if age.unwrap_or_else(|err| err.duration()) > FRESH {
         return None;
     }
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Removes the report of a program that crashed, so that it counts as closed at once.
+pub fn forget(program: &str) {
+    if let Ok(folder) = folder() {
+        let _ = std::fs::remove_file(folder.join(format!("{program}.json")));
+    }
 }
 
 /// A time for people to read, such as `350 ms` or `17.6 seconds`.
@@ -251,7 +261,9 @@ impl Reporter {
             if now.received > old.received {
                 let seconds = since.elapsed().as_secs();
                 let silent = now.silent_ms.saturating_sub(old.silent_ms);
-                let message = if silent == 0 {
+                let message = if silent == 0 && now.jumps > old.jumps {
+                    format!("The audio jumped in the last {seconds} seconds")
+                } else if silent == 0 {
                     format!("All audio arrived in the last {seconds} seconds")
                 } else {
                     format!(
@@ -288,6 +300,7 @@ impl Reporter {
                 source: status.source(),
                 address: sink.address.map(|address| address.to_string()),
                 delay_ms: health.delay_ms,
+                least_delay_ms: health.least_delay_ms,
                 adjustable: health.adjustable,
                 patch: readable_patch(patch),
                 levels_db: levels_db(levels),
@@ -330,6 +343,7 @@ impl Drop for Reporter {
         if let Some(path) = &self.path {
             let _ = std::fs::remove_file(path);
         }
+        crate::stop::forget_stop(self.program);
         if self.last.is_some() {
             let message = format!("{} stopped", journal::name_of(self.program));
             journal::write(Severity::Info, "stopped", message, Value::Null);
@@ -356,7 +370,10 @@ fn describe_gap(gap: &Gap, now: &Health) -> (String, Value) {
     data["seconds"] = gap.began.elapsed().as_secs().into();
     let silent = now.silent_ms.saturating_sub(gap.before.silent_ms);
     let (pause, delay) = (gap.longest_pause_ms, now.delay_ms);
-    let mut text = format!("{} of audio was missing. ", span(silent));
+    let mut text = match silent {
+        0 => "The audio jumped. ".to_owned(),
+        _ => format!("{} of audio was missing. ", span(silent)),
+    };
     // Writing to a string cannot fail.
     let _ = if pause > delay {
         data["cause"] = "network-pause".into();

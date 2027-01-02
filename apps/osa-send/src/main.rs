@@ -382,8 +382,24 @@ impl Log {
     }
 }
 
+/// Writes down why it does not run. Without a window, nobody would know.
+fn not_started(problem: &impl ToString) {
+    journal::open(PROGRAM);
+    let message = format!("The sender did not start: {}", problem.to_string());
+    let severity = journal::Severity::Error;
+    journal::write(severity, "not-started", message, serde_json::Value::Null);
+}
+
 fn run() -> Result<ExitCode> {
-    let Some(options) = parse_options(std::env::args().skip(1))? else {
+    let arguments = || std::env::args().skip(1);
+    let asks = ["--check-options", "--list-devices"];
+    let only_asks = arguments().any(|argument| asks.contains(&argument.as_str()));
+    let options = parse_options(arguments()).inspect_err(|problem| {
+        if !only_asks {
+            not_started(problem);
+        }
+    });
+    let Some(options) = options? else {
         say!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     };
@@ -445,7 +461,11 @@ fn work(options: &Options, before: f64) -> Result<()> {
     })?;
     stay_awake();
 
-    let outlet = Outlet::open(options)?;
+    let outlet = Outlet::open(options).inspect_err(|problem| {
+        if options.target.is_none() {
+            not_started(problem);
+        }
+    })?;
     let left = options.seconds.map(|seconds| (seconds - before).max(0.0));
     let left = left.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
     let mut progress = Progress {

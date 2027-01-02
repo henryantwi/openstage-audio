@@ -18,7 +18,7 @@ mod words;
 
 pub use code::{CodeError, Key, SystemCode};
 pub use controller::{Controller, Found, Order, Stranger};
-pub use node::{DELAYS_MS, MAX_PATCH, Node, NodeConfig, NodeStatus, tidy_patch};
+pub use node::{DELAYS_MS, MAX_PATCH, Node, NodeConfig, NodeStatus, tidy_patch, version};
 pub use peers::Adapter;
 pub use sink::{Connection, SinkConfig, SinkView, Wanted};
 pub use source::{MAX_LISTENERS, SourceConfig, Target};
@@ -44,7 +44,8 @@ pub enum Action {
     Gate(Gate),
     /// Send audio to exactly these receivers from now on.
     Targets(Vec<Target>),
-    /// Write this to disk, and then call `Node::saved` with the same number.
+    /// Write this to disk, and then call `Node::saved` with the same number and how it
+    /// went.
     Save { id: u64, what: Save },
 }
 
@@ -52,10 +53,13 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Save {
     Connection(Connection),
-    Computer {
-        name: String,
-        locked: bool,
-    },
+    /// The same connection as before, whose source was found at another address. Nobody
+    /// decided that, so it is written even if this computer is locked.
+    Address(Connection),
+    /// What people call this computer.
+    Name(String),
+    /// Whether anything of this computer may be changed.
+    Locked(bool),
     /// How long the destination holds audio, in milliseconds.
     Delay(u16),
     /// What people call the channels of the stream.

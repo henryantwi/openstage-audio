@@ -313,17 +313,16 @@ impl World {
                     let program = &mut self.programs[from];
                     let node = program.node.as_mut().unwrap();
                     match &what {
-                        Save::Connection(connection) => program.saved = connection.clone(),
-                        Save::Computer { name, locked } => {
-                            node.set_computer(name.clone(), *locked);
+                        Save::Connection(connection) | Save::Address(connection) => {
+                            program.saved = connection.clone();
                         }
                         Save::Labels(labels) => node.set_labels(labels.clone()),
-                        Save::Delay(_) => {}
+                        Save::Name(_) | Save::Locked(_) | Save::Delay(_) => {}
                     }
-                    if !matches!(what, Save::Connection(_)) {
+                    if !matches!(what, Save::Connection(_) | Save::Address(_)) {
                         program.settings.push(what);
                     }
-                    node.saved(id, true, self.now, &mut out);
+                    node.saved(id, Outcome::Ok, self.now, &mut out);
                     self.act(from, out);
                 }
             }
@@ -1371,6 +1370,8 @@ fn settings_are_changed_once_even_if_packets_get_lost() {
         assert_eq!(world.set(0, Setting::Locked(true)), Outcome::Ok);
         let refused = world.set(0, Setting::Name("Other".into()));
         assert_eq!(refused, Outcome::Locked);
+        // That is so already, and nobody has to unlock anything for it.
+        assert_eq!(world.set(0, Setting::Name("Hall".into())), Outcome::Ok);
         assert_eq!(world.set(0, Setting::Locked(false)), Outcome::Ok);
         assert_eq!(world.programs[0].settings.len(), 5);
     }
@@ -1448,4 +1449,59 @@ fn a_new_patch_does_not_interrupt_the_audio() {
         };
         assert!(daw.records.contains(&record));
     }
+}
+
+#[test]
+fn audio_keeps_its_patch_until_the_next_one_is_there() {
+    let mut world = World::new(28, &[Stage, Daw, Stage]);
+    world.want(1, 0);
+    world.programs[1].saved.patch = vec![4, 5];
+    world.start(0);
+    world.start(1);
+    world.add_controller(7);
+    world.time_to_play(1);
+    let patch = |world: &World| {
+        let node = world.programs[1].node.as_ref().unwrap();
+        (node.playing_patch().to_vec(), node.patch().to_vec())
+    };
+    assert_eq!(patch(&world), (vec![4, 5], vec![4, 5]));
+    // The next source is not there yet.
+    world.give(1, Some(2), 0);
+    assert_eq!(world.outcome(), Outcome::Ok);
+    for _ in 0..200 {
+        world.step();
+        assert!(world.plays(1));
+        assert_eq!(patch(&world), (vec![4, 5], vec![]));
+    }
+    world.start(2);
+    let stream = world.stream(2);
+    let started = world.now;
+    loop {
+        world.step();
+        let gate = world.programs[1].gate;
+        let new = matches!(gate, Gate::Only { stream: now, .. } if now == stream);
+        let expected = if new { vec![] } else { vec![4, 5] };
+        assert_eq!(patch(&world).0, expected);
+        if new {
+            break;
+        }
+        assert!(world.now - started < 10.0, "it never changes over");
+    }
+}
+
+#[test]
+fn an_instruction_that_was_given_up_is_not_carried_out_later() {
+    let mut world = World::new(29, &[Stage, Daw]);
+    world.start_all();
+    world.add_controller(7);
+    world.run(5.0);
+    world.programs[1].connected = false;
+    world.give(1, Some(0), 0);
+    world.run(10.0);
+    world.controller.as_mut().unwrap().cancel();
+    world.programs[1].connected = true;
+    world.run(20.0);
+    assert_eq!(world.programs[1].saved.wanted, None);
+    let controller = world.controller.as_ref().unwrap();
+    assert!(controller.found().any(|found| found.device_id == 2));
 }

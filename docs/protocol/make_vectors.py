@@ -148,7 +148,7 @@ VECTORS = {
         + record(5, struct.pack(">HHHH", 1, 4, 0xFFFF, 0))
         + record(6, struct.pack(">HH", 0, 0) + bytes([0, 40, 255]))
         + record(6, struct.pack(">HH", 1, 1) + bytes([12]))
-        + record(7, struct.pack(">HHHHIIIIIII", 1, 200, 1, 311, 1000, 7, 6, 5, 40, 3, 60))
+        + record(7, struct.pack(">HHHHIIIIIIIHH", 1, 200, 1, 311, 1000, 7, 6, 5, 40, 3, 60, 20, 0))
         + record(8, struct.pack(">HHHHI", 1, 2, 3, 1, 0x12345678)), counter=15),
 }
 

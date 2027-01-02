@@ -34,7 +34,9 @@ const READ_TIMEOUT: Duration = Duration::from_millis(50);
 /// How many requests for lost packets can wait. If there are more, receivers ask again.
 const QUEUE_REQUESTS: usize = 64;
 /// How many channels of a stream can be chosen from.
-const SOURCE_CHANNELS: usize = 128;
+const SOURCE_CHANNELS: usize = osa_control::MAX_PATCH;
+/// For how long audio may still come from somewhere that was just disconnected.
+const LEAVING: Duration = Duration::from_secs(2);
 /// The most channels of a stream that are measured.
 const MEASURED_CHANNELS: usize = 256;
 
@@ -276,6 +278,8 @@ pub(crate) struct Shared {
     /// Audio came from the right place, but from an unknown session.
     pub unknown_session: AtomicBool,
     stray: Mutex<Option<Stray>>,
+    /// When it was last decided what to let in.
+    decided: Mutex<Option<Instant>>,
     knobs: Mutex<Knobs>,
 }
 
@@ -315,6 +319,13 @@ impl Shared {
         }
     }
 
+    /// How long audio is held now, or will be once somebody listens.
+    pub fn delay(&self) -> Option<Duration> {
+        let knobs = lock(&self.knobs);
+        let now = knobs.listening.as_ref().map(|l| l.controls.delay());
+        now.or(knobs.delay)
+    }
+
     pub fn listening(&self) -> Option<Listening> {
         lock(&self.knobs).listening.clone()
     }
@@ -332,6 +343,7 @@ impl Shared {
     }
 
     pub fn set_gate(&self, gate: Gate) {
+        *lock(&self.decided) = Some(Instant::now());
         self.change(|changes| changes.gate = gate);
     }
 
@@ -394,6 +406,7 @@ impl Port {
             last_audio: AtomicU64::new(0),
             unknown_session: AtomicBool::new(false),
             stray: Mutex::default(),
+            decided: Mutex::default(),
             knobs: Mutex::default(),
         });
         let (thread_socket, thread_shared) = (Arc::clone(&socket), Arc::clone(&shared));
@@ -627,6 +640,10 @@ fn receive(socket: &UdpSocket, shared: &Shared) {
 }
 
 fn note_stray(shared: &Shared, from: SocketAddr, at: Instant) {
+    let decided = *lock(&shared.decided);
+    if decided.is_some_and(|decided| at.duration_since(decided) < LEAVING) {
+        return;
+    }
     let mut stray = lock(&shared.stray);
     let fresh = |stray: &Stray| at.duration_since(stray.at) < Duration::from_secs(1);
     if !stray.as_ref().is_some_and(fresh) {

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
+use crate::PROGRAM;
 use crate::screen::{self, warn};
 
 /// Makes a program the worker. This says for how many seconds there have been workers.
@@ -100,12 +101,21 @@ pub fn supervise() -> Result<ExitCode, Box<dyn std::error::Error>> {
         command.args(&arguments).env(WORKER, seconds.to_string());
         command.spawn()
     };
-    watch(run, &interrupts)
+    // Those were for a program that is gone.
+    osa_live::forget_stop(PROGRAM);
+    let code = watch(run, &interrupts, &|| osa_live::forget_stop(PROGRAM));
+    if interrupts.load(Relaxed) == 0 && matches!(code, Ok(code) if code == ExitCode::SUCCESS) {
+        // The worker did this itself, unless it crashed on the way.
+        osa_live::report::forget(PROGRAM);
+    }
+    code
 }
 
+/// `asked_to_stop` says whether somebody asked a worker to end that crashed before it did.
 fn watch(
     run: impl Fn(f64) -> std::io::Result<Child>,
     interrupts: &AtomicU32,
+    asked_to_stop: &dyn Fn() -> bool,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let started = Instant::now();
     let interrupted = || interrupts.load(Relaxed) > 0;
@@ -128,15 +138,19 @@ fn watch(
             std::thread::sleep(Duration::from_millis(50));
         };
         match replace(status) {
+            // Some drivers crash when they are closed. That is no reason to go on.
+            Some(_) if !interrupted() && asked_to_stop() => return Ok(ExitCode::SUCCESS),
             Some(pause) if !interrupted() => {
                 if !pause.is_zero() {
                     warn(format!("It crashed ({status}). Starting again."));
                 }
                 let ended = Instant::now();
-                while ended.elapsed() < pause && !interrupted() {
+                let mut asked = false;
+                while ended.elapsed() < pause && !interrupted() && !asked {
                     std::thread::sleep(Duration::from_millis(50));
+                    asked = asked_to_stop();
                 }
-                if interrupted() {
+                if interrupted() || asked {
                     return Ok(ExitCode::SUCCESS);
                 }
             }
@@ -243,7 +257,12 @@ mod tests {
 
     /// Runs the test with this name as the worker. Returns what the supervisor says and
     /// for how long each worker found the work to have gone on.
-    fn supervise(plan: &str, interrupts: &AtomicU32, report: &Path) -> (ExitCode, Vec<f64>) {
+    fn supervise(
+        plan: &str,
+        interrupts: &AtomicU32,
+        stop: bool,
+        report: &Path,
+    ) -> (ExitCode, Vec<f64>) {
         let _ = std::fs::remove_file(report);
         let run = |seconds: f64| {
             let mut command = Command::new(std::env::current_exe().unwrap());
@@ -254,7 +273,7 @@ mod tests {
                 .env(REPORT, report);
             command.spawn()
         };
-        let code = watch(run, interrupts).unwrap();
+        let code = watch(run, interrupts, &|| stop).unwrap();
         let text = std::fs::read_to_string(report).unwrap();
         let times = text.lines().map(|line| line.split_once(' ').unwrap().1);
         (code, times.map(|time| time.parse().unwrap()).collect())
@@ -267,7 +286,7 @@ mod tests {
         }
         let report = std::env::temp_dir().join(format!("osa-workers-{}", std::process::id()));
         let never = AtomicU32::new(0);
-        let (code, times) = supervise("hang crash hang work", &never, &report);
+        let (code, times) = supervise("hang crash hang work", &never, false, &report);
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(times.len(), 4);
         assert!(times.is_sorted() && times[0] < 0.5 && times[3] > 3.0);
@@ -275,9 +294,12 @@ mod tests {
             ("hang fail", ExitCode::FAILURE),
             ("hang-at-the-end", ExitCode::SUCCESS),
         ] {
-            let (code, times) = supervise(plan, &never, &report);
+            let (code, times) = supervise(plan, &never, false, &report);
             assert_eq!((code, times.len()), (expected, plan.split(' ').count()));
         }
+        // It was asked to stop, and the driver crashed while it did.
+        let (code, times) = supervise("crash", &never, true, &report);
+        assert_eq!((code, times.len()), (ExitCode::SUCCESS, 1));
         // Ctrl+C twice, while it does not react. It must not stay behind.
         let twice = AtomicU32::new(0);
         std::thread::scope(|scope| {
@@ -289,7 +311,7 @@ mod tests {
                 twice.store(2, Relaxed);
             });
             std::fs::remove_file(&report).unwrap();
-            let (code, _) = supervise("wait", &twice, &report);
+            let (code, _) = supervise("wait", &twice, false, &report);
             assert_eq!(code, ExitCode::FAILURE);
         });
         let text = std::fs::read_to_string(&report).unwrap();

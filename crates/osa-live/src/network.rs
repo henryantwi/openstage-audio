@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use osa_control::{
     Action, Gate, KeyState, Node, NodeConfig, NodeStatus, Save, SinkConfig, SourceConfig, level_of,
 };
-use osa_protocol::{Health, MAX_PACKET_LEN};
+use osa_protocol::{Health, MAX_PACKET_LEN, Outcome};
 use osa_transport::Levels;
 use serde_json::{Map, Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -166,7 +166,7 @@ impl Core {
         let mut actions = Vec::new();
         work(&mut node, self.now(), &mut actions);
         self.wires.perform(actions);
-        self.wires.port.set_patch(node.patch());
+        self.wires.port.set_patch(node.playing_patch());
     }
 
     /// Talks to the others.
@@ -228,6 +228,9 @@ impl Core {
         let port = &self.wires.port;
         let mut health = Health {
             sink_id: sink.sink_id,
+            // Also before its audio device is open.
+            delay_ms: port.delay().map_or(0, |delay| delay.as_millis() as u16),
+            least_delay_ms: sink.least_delay_ms,
             adjustable: sink.adjustable,
             ..Health::default()
         };
@@ -241,7 +244,6 @@ impl Core {
         let playing = player.playing.load(Relaxed);
         let quiet = port.quiet_for().filter(|_| playing);
         let quiet = quiet.map_or(0, |quiet| quiet.as_millis() as u64);
-        health.delay_ms = listening.controls.delay().as_millis() as u16;
         health.longest_pause_ms = pauses.note(pause.max(quiet));
         health.received = small(player.received.load(Relaxed));
         health.missing = small(player.lost.load(Relaxed));
@@ -359,16 +361,19 @@ impl Core {
     /// Returns whether that was a connection, and it worked.
     fn save(&self, id: u64, what: &Save) -> bool {
         let missing = || io::Error::from(ErrorKind::NotFound);
+        let free = matches!(what, Save::Address(_) | Save::Locked(_));
+        // Somebody may have locked it a moment ago, in another program.
+        if !free && Computer::load().is_ok_and(|computer| computer.locked) {
+            self.with_node(|node, now, out| node.saved(id, Outcome::Locked, now, out));
+            return false;
+        }
         let sink_id = self.sink.map(|sink| sink.sink_id).ok_or_else(missing);
         let result = match what {
-            Save::Connection(connection) => {
+            Save::Connection(connection) | Save::Address(connection) => {
                 sink_id.and_then(|sink_id| store::save_connection(sink_id, connection))
             }
-            Save::Computer { name, locked } => Computer {
-                name: name.clone(),
-                locked: *locked,
-            }
-            .save(),
+            Save::Name(name) => Computer::change(|computer| computer.name.clone_from(name)),
+            Save::Locked(locked) => Computer::change(|computer| computer.locked = *locked),
             Save::Delay(delay_ms) => {
                 sink_id.and_then(|sink_id| settings::save_delay(sink_id, *delay_ms))
             }
@@ -386,8 +391,13 @@ impl Core {
             self.wires.port.set_delay(delay);
         }
         let saved = result.is_ok();
-        self.with_node(|node, now, out| node.saved(id, saved, now, out));
-        saved && matches!(what, Save::Connection(_))
+        let outcome = if saved {
+            Outcome::Ok
+        } else {
+            Outcome::NotSaved
+        };
+        self.with_node(|node, now, out| node.saved(id, outcome, now, out));
+        saved && matches!(what, Save::Connection(_) | Save::Address(_))
     }
 }
 
@@ -532,7 +542,7 @@ impl Watcher {
 
     /// How long audio is held now, if anybody listens.
     pub fn delay(&self) -> Option<Duration> {
-        Some(self.0.wires.port.listening()?.controls.delay())
+        self.0.wires.port.delay()
     }
 
     /// Where audio came from lately that was not let in.

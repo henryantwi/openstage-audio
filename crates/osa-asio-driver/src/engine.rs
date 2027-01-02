@@ -99,7 +99,14 @@ struct Ends {
     mix: QueueWriter,
 }
 
+/// The DAW takes a whole buffer at once, so all of it has to be there. This leaves a
+/// little time for the way.
+fn least_delay_ms(buffer_frames: usize) -> u16 {
+    (buffer_frames * 1000).div_ceil(SAMPLE_RATE as usize) as u16 + 3
+}
+
 fn link(settings: &Settings, buffer_frames: usize) -> Result<(Links, Ends), String> {
+    let least = least_delay_ms(buffer_frames);
     let receives = settings.source == Source::Network;
     let network = Network::start(NetworkConfig {
         program: PROGRAM,
@@ -110,7 +117,7 @@ fn link(settings: &Settings, buffer_frames: usize) -> Result<(Links, Ends), Stri
             channels: INPUTS as u16,
             from: settings.from,
             adjustable: true,
-            least_delay_ms: 5,
+            least_delay_ms: least,
         }),
         source: Some(mix::describe()),
     })?;
@@ -120,7 +127,7 @@ fn link(settings: &Settings, buffer_frames: usize) -> Result<(Links, Ends), Stri
     let config = ListenConfig {
         channels: INPUTS,
         sample_rate: SAMPLE_RATE,
-        delay: Duration::from_millis(settings.delay_ms.into()),
+        delay: Duration::from_millis(settings.delay_ms.max(least.into()).into()),
         // The DAW takes a whole buffer at once.
         block: Duration::from_secs_f64(buffer_frames as f64 / f64::from(SAMPLE_RATE)),
     };
@@ -192,7 +199,9 @@ impl Engine {
         // It can have changed since the device was opened.
         let running = state.running.as_ref();
         let delay = running.and_then(|running| running.links.network.port().delay());
-        let delay = delay.map_or(state.settings.delay_ms, |delay| delay.as_millis() as u32);
+        let least = least_delay_ms(frames as usize).into();
+        let soon = state.settings.delay_ms.max(least);
+        let delay = delay.map_or(soon, |delay| delay.as_millis() as u32);
         let delay = match state.settings.source {
             Source::Network => delay * SAMPLE_RATE / 1000,
             Source::Tones => 0,

@@ -259,12 +259,12 @@ impl World {
                 Action::Gate(gate) => self.programs[index].gate = gate,
                 Action::Targets(targets) => self.programs[index].targets = targets,
                 Action::Save { id, what } => {
-                    if let Save::Connection(connection) = what {
+                    if let Save::Connection(connection) | Save::Address(connection) = what {
                         self.programs[index].saved = connection;
                     }
                     let mut out = Vec::new();
                     let node = self.programs[index].node.as_mut().unwrap();
-                    node.saved(id, true, self.now, &mut out);
+                    node.saved(id, Outcome::Ok, self.now, &mut out);
                     self.act(index, out);
                 }
             }

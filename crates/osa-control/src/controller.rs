@@ -150,6 +150,9 @@ pub struct Controller {
     strangers: Vec<(Stranger, f64)>,
     look_every: f64,
     order: Option<Sent>,
+    /// The programs that said goodbye. All others that are gone broke down, or lost the
+    /// network.
+    goodbyes: Vec<(u64, u16)>,
     next_announcement: f64,
     announced: u32,
 }
@@ -168,6 +171,7 @@ impl Controller {
             strangers: Vec::new(),
             look_every: LOOK_EVERY,
             order: None,
+            goodbyes: Vec::new(),
             next_announcement: now,
             announced: 0,
         }
@@ -188,6 +192,11 @@ impl Controller {
             .collect()
     }
 
+    /// Whether a program that is gone was closed by somebody.
+    pub fn said_goodbye(&self, device_id: u64, port: u16) -> bool {
+        self.goodbyes.contains(&(device_id, port))
+    }
+
     /// Asks each program this often how it is doing, in seconds.
     pub fn look_every(&mut self, seconds: f64) {
         self.look_every = seconds;
@@ -201,6 +210,12 @@ impl Controller {
             next: now,
             outcome: None,
         });
+    }
+
+    /// Forgets the last instruction. Otherwise a program that comes back after an hour
+    /// would still be told to do it.
+    pub fn cancel(&mut self) {
+        self.order = None;
     }
 
     /// The answer to the last instruction.
@@ -310,6 +325,15 @@ impl Controller {
             return;
         }
         let heard = self.peers.hear(announcement, now).is_some();
+        let is_known = |program: &Program| (program.found.device_id, program.found.port) == id;
+        if heard {
+            self.goodbyes.retain(|known| *known != id);
+        } else if announcement.leaving
+            && !self.said_goodbye(id.0, id.1)
+            && self.programs.iter().any(is_known)
+        {
+            self.goodbyes.push(id);
+        }
         let known = self
             .programs
             .iter_mut()

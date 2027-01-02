@@ -289,3 +289,41 @@ fn the_patch_and_the_delay_change_while_it_plays() {
 }
 
 const SILENT: u16 = osa_protocol::SILENT;
+
+/// The network gets slower for good, but by less than the delay, so nothing is missing.
+#[test]
+fn jumping_back_plays_nothing_twice() {
+    let mut packetizer = Packetizer::new(StreamConfig {
+        device_id: 1,
+        session_id: 1,
+        stream_id: 0,
+        sample_rate: 48_000,
+        channels: 1,
+        frames_per_packet: 48,
+        format: SampleFormat::Int24,
+    });
+    let mut player = Player::new(1, 48_000, 0.1);
+    let mut travelling = std::collections::VecDeque::new();
+    let (mut last, mut heard) = (0, 0);
+    for block in 0..8_000_i32 {
+        let now = f64::from(block + 1) / 1000.0;
+        let audio: Vec<i32> = (1..=48).map(|n| (block * 48 + n) * 256).collect();
+        let slower = if block > 3_000 { 0.06 } else { 0.0 };
+        packetizer
+            .send_block(&audio, |packet| {
+                travelling.push_back((now + slower, packet.to_vec()));
+            })
+            .unwrap();
+        while let Some((arrival, packet)) = travelling.pop_front_if(|next| next.0 <= now) {
+            player.receive(&packet, arrival);
+        }
+        let mut out = [0; 48];
+        player.render(now, &mut out);
+        for sample in out.into_iter().filter(|&sample| sample != 0) {
+            assert!(sample > last, "heard twice after {now} s");
+            (last, heard) = (sample, heard + 1);
+        }
+    }
+    assert_eq!(player.stats().jumps.load(Relaxed), 1);
+    assert!(heard > 48 * 7_500);
+}

@@ -105,6 +105,9 @@ struct Attempt {
 pub(crate) struct Sink {
     pub config: SinkConfig,
     pub connection: Connection,
+    /// The patch for the audio that is let in now. While a new connection is on its way,
+    /// the old audio keeps its own.
+    playing_patch: Patch,
     active: Option<Active>,
     attempt: Option<Attempt>,
     refused: Option<(Outcome, f64)>,
@@ -143,6 +146,7 @@ impl Sink {
         Self {
             config,
             connection: Connection::default(),
+            playing_patch: Patch::default(),
             active: None,
             attempt: None,
             refused: None,
@@ -150,6 +154,26 @@ impl Sink {
             better_since: None,
             next_improvement: f64::NEG_INFINITY,
         }
+    }
+
+    /// Takes what was saved to disk.
+    pub fn restore(&mut self, connection: Connection) {
+        self.connection = connection;
+        self.use_patch();
+    }
+
+    /// Which channels of the source to play now. Audio from a fixed address is not
+    /// patched, since nobody could change that.
+    pub fn patch(&self) -> &[u16] {
+        if self.config.manual {
+            &[]
+        } else {
+            &self.playing_patch
+        }
+    }
+
+    fn use_patch(&mut self) {
+        self.playing_patch.clone_from(&self.connection.patch);
     }
 
     fn wanted(&self) -> Option<StreamRef> {
@@ -186,9 +210,14 @@ impl Sink {
         self.connection = connection;
         self.refused = None;
         self.attempt = None;
-        if self.connection.wanted.is_none() {
+        let Some(wanted) = self.wanted() else {
             self.hang_up(context);
             context.out.push(Action::Gate(Gate::Closed));
+            return;
+        };
+        let other = |active: &Active| active.stream != wanted;
+        if !self.active.as_ref().is_some_and(other) {
+            self.use_patch();
         }
     }
 
@@ -443,6 +472,7 @@ impl Sink {
 
     /// Opens the gate for the audio that a Grant describes.
     fn update(&mut self, grant: &Grant, context: &mut Context<'_>) {
+        let wanted = self.wanted();
         let Some(active) = &mut self.active else {
             return;
         };
@@ -456,6 +486,9 @@ impl Sink {
                 stream: active.stream,
                 session_id: grant.session_id,
             }));
+            if Some(active.stream) == wanted {
+                self.use_patch();
+            }
         }
     }
 

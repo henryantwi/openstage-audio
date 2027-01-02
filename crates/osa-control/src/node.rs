@@ -25,7 +25,8 @@ const KNOCK_EVERY: f64 = 10.0;
 const LEVEL_SECONDS: f64 = 1.0;
 /// The most levels that fit in a State with everything else.
 const MAX_LEVELS: usize = 256;
-/// The most channels of a destination that can be patched.
+/// The most channels of a destination that can be patched, and how many channels of a
+/// source there are to choose from.
 pub const MAX_PATCH: usize = 128;
 /// The most bytes of names in one packet.
 const LABEL_BYTES: usize = 1000;
@@ -245,7 +246,7 @@ impl Node {
         }
         self.unreadable = connection.is_none();
         if let Some(sink) = &mut self.sink {
-            sink.connection = connection.unwrap_or_default();
+            sink.restore(connection.unwrap_or_default());
         }
         !self.unreadable
     }
@@ -338,7 +339,7 @@ impl Node {
                     && self.pending.is_none()
                     && let Some(sink) = &self.sink
                 {
-                    let what = Save::Connection(sink.connection.clone());
+                    let what = Save::Address(sink.connection.clone());
                     self.save(what, out);
                 }
             }
@@ -504,23 +505,24 @@ impl Node {
 
     /// Returns what to save, or what to answer right away.
     fn check_setting(&self, setting: Setting) -> Result<Save, Outcome> {
-        if self.locked && !matches!(setting, Setting::Locked(_)) {
+        let unlocks = matches!(setting, Setting::Locked(_));
+        // What is so already needs no change, which is fine on a locked computer too.
+        let save = self.save_for(setting)?;
+        if self.locked && !unlocks {
             return Err(Outcome::Locked);
         }
+        Ok(save)
+    }
+
+    fn save_for(&self, setting: Setting) -> Result<Save, Outcome> {
         match setting {
             Setting::Name(name) if name.is_empty() || name.contains(['/', '#']) => {
                 Err(Outcome::Unsupported)
             }
             Setting::Name(name) if name == self.name => Err(Outcome::Ok),
-            Setting::Name(name) => Ok(Save::Computer {
-                name,
-                locked: self.locked,
-            }),
+            Setting::Name(name) => Ok(Save::Name(name)),
             Setting::Locked(locked) if locked == self.locked => Err(Outcome::Ok),
-            Setting::Locked(locked) => Ok(Save::Computer {
-                name: self.name.clone(),
-                locked,
-            }),
+            Setting::Locked(locked) => Ok(Save::Locked(locked)),
             Setting::Delay { sink_id, delay_ms } => match &self.sink {
                 Some(sink) if sink.config.sink_id == sink_id => {
                     let least = sink.config.least_delay_ms;
@@ -580,11 +582,15 @@ impl Node {
         };
         let wanted = sink.connection.wanted.as_ref();
         let patch = tidy_patch(&connect.patch, sink.config.channels);
+        let too_high = |&channel: &u16| channel != SILENT && usize::from(channel) >= MAX_PATCH;
         if sink.config.sink_id != connect.sink_id {
             Err(Outcome::Unknown)
         } else if sink.config.manual {
             Err(Outcome::Manual)
-        } else if connect.patch.len() > MAX_PATCH || self.is_own_stream(connect.source) {
+        } else if connect.patch.len() > MAX_PATCH
+            || connect.patch.iter().any(too_high)
+            || self.is_own_stream(connect.source)
+        {
             Err(Outcome::Unsupported)
         } else if wanted.map(|wanted| wanted.stream) == connect.source
             && sink.connection.patch == patch
@@ -611,26 +617,29 @@ impl Node {
         }
     }
 
-    /// Something was written to disk, or could not be.
-    pub fn saved(&mut self, id: u64, ok: bool, now: f64, out: &mut Vec<Action>) {
+    /// Something was written to disk, or not, and why.
+    pub fn saved(&mut self, id: u64, outcome: Outcome, now: f64, out: &mut Vec<Action>) {
         let is_it = |pending: &mut Pending| pending.id == id;
         let Some(pending) = self.pending.take_if(is_it) else {
             return;
         };
         match pending.what {
-            _ if !ok => {}
-            Save::Connection(connection) => {
+            _ if outcome != Outcome::Ok => {}
+            Save::Connection(connection) | Save::Address(connection) => {
                 self.unreadable = false;
                 self.with_sink(now, out, |sink, context| sink.connect(connection, context));
             }
-            Save::Computer { name, locked } => {
-                self.set_computer(name, locked);
+            Save::Name(name) => {
+                self.set_computer(name, self.locked);
+                self.announce_soon(now);
+            }
+            Save::Locked(locked) => {
+                self.locked = locked;
                 self.announce_soon(now);
             }
             Save::Delay(delay_ms) => self.health.delay_ms = delay_ms,
             Save::Labels(labels) => self.set_labels(labels),
         }
-        let outcome = if ok { Outcome::Ok } else { Outcome::NotSaved };
         self.reply_state(pending.link, pending.request, outcome, now, out);
     }
 
@@ -690,7 +699,12 @@ impl Node {
             let sink_id = sink.config.sink_id;
             records.push(Record::Patch {
                 sink_id,
-                patch: sink.connection.patch.clone(),
+                // Otherwise a patch would show up that nobody hears.
+                patch: if sink.config.manual {
+                    Vec::new()
+                } else {
+                    sink.connection.patch.clone()
+                },
             });
             records.push(Record::Levels {
                 of: LevelsOf::Sink(sink_id),
@@ -718,9 +732,14 @@ impl Node {
         view
     }
 
-    /// Which channels of the source the destination plays.
+    /// Which channels of the source the destination plays now.
+    pub fn playing_patch(&self) -> &[u16] {
+        self.sink.as_ref().map_or(&[], Sink::patch)
+    }
+
+    /// The same as it was chosen, which may be for a source that is still looked for.
     pub fn patch(&self) -> &[u16] {
-        let sink = self.sink.as_ref();
+        let sink = self.sink.as_ref().filter(|sink| !sink.config.manual);
         sink.map_or(&[], |sink| &sink.connection.patch)
     }
 
@@ -872,7 +891,8 @@ pub fn tidy_patch(patch: &[u16], channels: u16) -> Vec<u16> {
     patch
 }
 
-fn version() -> [u16; 3] {
+/// The version of these programs.
+pub fn version() -> [u16; 3] {
     let mut parts = env!("CARGO_PKG_VERSION").split('.');
     [(); 3].map(|()| parts.next().and_then(|part| part.parse().ok()).unwrap_or(0))
 }

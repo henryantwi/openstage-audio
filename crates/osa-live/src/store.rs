@@ -111,6 +111,13 @@ impl Computer {
         Ok(computer)
     }
 
+    /// Changes one thing, and leaves the rest as it is in the file.
+    pub fn change(work: impl FnOnce(&mut Self)) -> io::Result<()> {
+        let mut computer = Self::load()?;
+        work(&mut computer);
+        computer.save()
+    }
+
     pub fn save(&self) -> io::Result<()> {
         let locked = if self.locked { "yes" } else { "no" };
         let text = format!("name = {}\nlocked = {locked}\n", self.name);

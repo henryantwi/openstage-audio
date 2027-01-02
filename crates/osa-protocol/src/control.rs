@@ -195,6 +195,8 @@ pub struct Health {
     pub delay_ms: u16,
     /// Whether the delay can be changed from here.
     pub adjustable: bool,
+    /// The shortest delay that works with its audio device. 0 means that it does not say.
+    pub least_delay_ms: u16,
     /// The longest time without a packet in the last 10 seconds.
     pub longest_pause_ms: u16,
     pub received: u32,
@@ -445,6 +447,8 @@ impl Record {
                 ] {
                     out.extend(value.to_be_bytes());
                 }
+                out.extend(health.least_delay_ms.to_be_bytes());
+                out.extend([0; 2]);
             }
             Self::Program(program) => {
                 put(8);
@@ -523,6 +527,12 @@ impl Record {
                 silent_ms: u32_at(body, 24),
                 jumps: u32_at(body, 28),
                 played_seconds: u32_at(body, 32),
+                // The first versions did not have this.
+                least_delay_ms: if body.len() >= 38 {
+                    u16_at(body, 36)
+                } else {
+                    0
+                },
             }),
             _ => Self::Program(Program {
                 version: [0, 2, 4].map(|at| u16_at(body, at)),

@@ -166,6 +166,15 @@ pub struct Speakers {
     pub device: Option<String>,
 }
 
+impl Default for Speakers {
+    fn default() -> Self {
+        Self {
+            delay_ms: 200,
+            device: None,
+        }
+    }
+}
+
 impl Speakers {
     pub const LEAST_DELAY_MS: u16 = 20;
 
@@ -173,16 +182,18 @@ impl Speakers {
         Ok(crate::folder()?.join("speakers.txt"))
     }
 
-    pub fn load() -> Self {
-        let text = Self::path().and_then(std::fs::read_to_string);
-        Self::parse(&text.unwrap_or_default())
+    /// Without a file, these are the defaults. If it cannot be read, which another program
+    /// can cause for a moment, nobody knows where to play.
+    pub fn load() -> io::Result<Self> {
+        match std::fs::read_to_string(Self::path()?) {
+            Ok(text) => Ok(Self::parse(&text)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err),
+        }
     }
 
     fn parse(text: &str) -> Self {
-        let mut speakers = Self {
-            delay_ms: 200,
-            device: None,
-        };
+        let mut speakers = Self::default();
         for (name, value) in crate::store::lines(text) {
             match name {
                 "delay_ms" => {
@@ -211,19 +222,19 @@ impl Speakers {
 }
 
 /// How long a destination of this computer holds audio, in milliseconds.
-pub(crate) fn delay_of(sink_id: u16) -> Option<u16> {
+pub fn delay_of(sink_id: u16) -> Option<u16> {
     match sink_id {
         0 => Some(Settings::load().ok()?.delay_ms as u16),
-        _ => Some(Speakers::load().delay_ms),
+        _ => Some(Speakers::load().ok()?.delay_ms),
     }
 }
 
-pub(crate) fn save_delay(sink_id: u16, delay_ms: u16) -> io::Result<()> {
+pub fn save_delay(sink_id: u16, delay_ms: u16) -> io::Result<()> {
     match sink_id {
         0 => change(&[("delay_ms", Some(delay_ms.to_string()))]),
         _ => Speakers {
             delay_ms,
-            ..Speakers::load()
+            ..Speakers::load()?
         }
         .save(),
     }

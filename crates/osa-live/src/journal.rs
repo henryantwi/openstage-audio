@@ -7,6 +7,7 @@
 //!
 //! Writing takes a while, so nothing here may be called from an audio thread.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -89,6 +90,7 @@ fn days() -> io::Result<Vec<NaiveDate>> {
 fn delete_old() -> io::Result<()> {
     let today = Local::now().date_naive();
     for day in days()? {
+        // Those from the future stay, since it may be today's clock that is wrong.
         if (today - day).num_days() > KEEP_DAYS {
             fs::remove_file(path(day)?)?;
         }
@@ -111,13 +113,31 @@ pub fn write(level: Severity, event: &str, message: impl Into<String>, data: Val
 fn append(entry: &Entry) -> io::Result<()> {
     let path = path(entry.time.date_naive())?;
     fs::create_dir_all(folder()?)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
     if file.metadata()?.len() > MAX_BYTES {
         return Ok(());
     }
     // In one piece, so that lines of several programs never mix.
-    let line = serde_json::to_string(entry)? + "\n";
+    let mut line = serde_json::to_string(entry)? + "\n";
+    // After a power cut, the last line may have no end.
+    if ends_within_a_line(&mut file).unwrap_or(false) {
+        line.insert(0, '\n');
+    }
     file.write_all(line.as_bytes())
+}
+
+fn ends_within_a_line(file: &mut File) -> io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
 }
 
 /// All events since `since`, oldest first.
@@ -128,13 +148,17 @@ pub fn read(since: DateTime<Local>) -> io::Result<Vec<Entry>> {
 /// Reads events, and then those that are added later.
 pub struct Follower {
     since: DateTime<Local>,
-    /// The file that was read last, and how much of it.
-    last: Option<(NaiveDate, u64)>,
+    /// How much of each day's file was read. The clock can be set back, so the next event
+    /// need not be in the newest one.
+    read: BTreeMap<NaiveDate, u64>,
 }
 
 impl Follower {
     pub fn new(since: DateTime<Local>) -> Self {
-        Self { since, last: None }
+        Self {
+            since,
+            read: BTreeMap::new(),
+        }
     }
 
     /// Everything that is new, oldest first. Lines that make no sense are left out.
@@ -144,28 +168,22 @@ impl Follower {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
             days => days?,
         };
-        for day in days {
-            let begun = self.last.map_or(self.since.date_naive(), |(day, _)| day);
-            if day < begun {
-                continue;
-            }
-            let mut at = self
-                .last
-                .filter(|last| last.0 == day)
-                .map_or(0, |last| last.1);
-            let mut file = File::open(path(day)?)?;
-            if file.metadata()?.len() > at {
-                file.seek(SeekFrom::Start(at))?;
+        let first = self.since.date_naive();
+        for day in days.into_iter().filter(|&day| day >= first) {
+            let at = self.read.entry(day).or_default();
+            let path = path(day)?;
+            if fs::metadata(&path)?.len() > *at {
+                let mut file = File::open(path)?;
+                file.seek(SeekFrom::Start(*at))?;
                 let mut text = Vec::new();
                 file.read_to_end(&mut text)?;
                 // The rest of a line that is being written comes next time.
                 let whole = text.iter().rposition(|&byte| byte == b'\n');
                 text.truncate(whole.map_or(0, |end| end + 1));
-                at += text.len() as u64;
+                *at += text.len() as u64;
                 let lines = text.split(|&byte| byte == b'\n');
                 entries.extend(lines.filter_map(|line| serde_json::from_slice::<Entry>(line).ok()));
             }
-            self.last = Some((day, at));
         }
         entries.retain(|entry| entry.time >= self.since);
         Ok(entries)

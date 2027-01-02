@@ -1,5 +1,6 @@
 //! Connects the network to a sound card, and starts again when either breaks.
 
+use std::cell::Cell;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -46,9 +47,29 @@ pub fn play(options: &Options, shared: &Shared, ended: &impl Fn() -> bool) {
         source: None,
     };
     // It outlives the sound card, so that the connection does too.
-    let start = || Ok(Network::start(config())?);
-    let Some(network) = keep_trying(shared, ended, start) else {
-        return;
+    let other = Cell::new(None);
+    let start = || match Network::start(config()) {
+        Ok(network) => Ok(Some(network)),
+        // Otherwise this one would take over as soon as somebody stops the other.
+        Err(_) if another_plays(options.port, &other) => Ok(None),
+        Err(problem) => Err(problem.into()),
+    };
+    let network = match keep_trying(shared, ended, start) {
+        Some(Some(network)) => {
+            // Those were for a program that is gone. Before this, they could be for the one
+            // that plays already.
+            osa_live::forget_stop("osa-listen");
+            network
+        }
+        Some(None) => {
+            shared.show("The mix is played by another window already, so this one closes.".into());
+            let shown = Instant::now();
+            while shown.elapsed() < Duration::from_secs(4) && !ended() {
+                std::thread::sleep(LOOK_EVERY);
+            }
+            return;
+        }
+        None => return,
     };
     network.note_options();
     // Again if somebody chose another device.
@@ -56,6 +77,18 @@ pub fn play(options: &Options, shared: &Shared, ended: &impl Fn() -> bool) {
         play_once(options, shared, &network, ended)
     }) == Some(true)
     {}
+}
+
+/// Whether another copy of this program has the port. One that crashed leaves a report
+/// behind, so only one that wrote a new report since the last look counts.
+fn another_plays(port: u16, last: &Cell<Option<String>>) -> bool {
+    let report = osa_live::report::running("osa-listen");
+    let Some(report) = report.filter(|report| report.port == port) else {
+        last.set(None);
+        return false;
+    };
+    let before = last.replace(Some(report.time.clone()));
+    before.is_some_and(|before| before != report.time)
 }
 
 /// Returns None if it ended before it worked.
@@ -126,7 +159,7 @@ fn play_once(
     network: &Network,
     ended: &impl Fn() -> bool,
 ) -> Result<bool> {
-    let saved = Speakers::load();
+    let saved = Speakers::load()?;
     // A device that was given when starting this goes first.
     let wanted = |saved: &Speakers| options.device.clone().or(saved.device.clone());
     let device = find_device(wanted(&saved).as_deref())?;
@@ -191,7 +224,8 @@ fn play_once(
         }
         if looked.elapsed() > Duration::from_secs(1) {
             looked = Instant::now();
-            if wanted(&Speakers::load()) != wanted(&saved) {
+            // Another program can have the file open for a moment.
+            if Speakers::load().is_ok_and(|now| wanted(&now) != wanted(&saved)) {
                 break Ok(true);
             }
         }

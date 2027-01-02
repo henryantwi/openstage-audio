@@ -165,6 +165,7 @@ fn control_packets_match_the_reference() {
                 sink_id,
                 delay_ms: 200,
                 adjustable: true,
+                least_delay_ms: 20,
                 longest_pause_ms: 311,
                 received: 1000,
                 missing: 7,
