@@ -25,8 +25,8 @@ plays and connects again by itself.
 Everything has windows now. **OSA Controller** patches any channel to any input on a grid, names
 channels, saves setups, locks computers and explains problems. **OSA Virtual Soundcard** has the
 settings of the ASIO device. One installer sets up everything. These have been tried on one
-computer, with three pretend ones inside it. The installer has only been tried in a practice
-folder.
+computer, with three pretend ones inside it. The installer has updated one laptop, which kept its
+name, code and connections. The second laptop still has the old version.
 
 There is no deadline. The plan is to build everything, one phase at a time.
 
@@ -64,7 +64,7 @@ The phases were reordered, so **the numbers differ from the brief's**:
 | 6 End to end, WING to Reaper | The MVP | Software built. Needs the WING and a run of several hours |
 | 7 Stereo mix out | Part of 8 | Works between two laptops, from Reaper. Needs a run with OBS, without the Wi-Fi's pauses |
 | 8 Finding and connecting | 6.11 | Works between two laptops. Needs a run with three |
-| 9 OSA Controller | 7 | Software built, and tested on one computer. Needs to be installed and used on two |
+| 9 OSA Controller | 7 | Software built, and installed on one laptop. Needs to be used on two |
 | 10 Virtual soundcheck | Part of 8 | Not started. 48 channels from the DAW back to the WING |
 | 11 Windows sound device | Rest of 6 | Not started. Needs a driver signed by Microsoft |
 | 12 Hardening | 9 | Not started |

@@ -297,8 +297,8 @@ switched off in its settings. The sound then stops until Reaper is in front agai
 
 Everything here ran on one laptop. Three pretend computers ran in it at the same time, each
 with its own folder: a console with named channels, a DAW, and a computer that plays the mix.
-The installer ran in a practice folder, without changing Windows. Neither has been used on two real
-computers yet.
+The installer first ran in a practice folder, without changing Windows. Then it updated the laptop
+itself, which kept its name, code and connections. Neither has been used on two real computers yet.
 
 The windows were operated from scripts, which clicked, typed and took pictures of every page.
 
