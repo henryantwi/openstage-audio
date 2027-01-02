@@ -304,12 +304,14 @@ impl Outlet {
                 channels: 0,
                 sample_rate: SAMPLE_RATE,
             };
-            return Ok(Self::Managed(Network::start(NetworkConfig {
+            let network = Network::start(NetworkConfig {
                 program: PROGRAM,
                 port: options.port,
                 sink: None,
                 source: Some(source),
-            })?));
+            })?;
+            network.note_options();
+            return Ok(Self::Managed(network));
         };
         let any = match target {
             SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
