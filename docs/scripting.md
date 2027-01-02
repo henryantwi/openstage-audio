@@ -44,6 +44,7 @@ Each line is one event, in JSON:
 | `device-opened`, `device-started`, `device-stopped`, `device-failed` | The audio device of a program |
 | `audio-started`, `audio-stopped` | Audio from another computer |
 | `audio-gap` | Audio was missing, and silence was played instead |
+| `audio-skipped` | The sender lost audio before it could send it, or its device reported glitches |
 | `health` | How much arrived, was late or was lost in the last minute |
 | `state-changed` | How a destination is doing, such as playing, or looking for its source |
 | `connection-changed` | What a destination plays, or its patch |
@@ -56,7 +57,8 @@ Each line is one event, in JSON:
 | `installed`, `removed`, `setup-failed` | The installer |
 
 The `cause` of an `audio-gap` is `network-pause`, `late`, `lost`, `jump` if the sender or this
-computer stopped for a moment, or `busy` if everything arrived but was not played in time.
+computer stopped for a moment, or `busy` if no packets were lost, so that one of the two was too
+slow. If it was the sender, its own log says `audio-skipped`.
 
 `osa logs` reads them. It can look back with `--minutes`, show only `--problems`, one `--program`
 or one `--event`, and go on with `--follow`.

@@ -386,8 +386,8 @@ fn describe_gap(gap: &Gap, now: &Health) -> (String, Value) {
         data["cause"] = "busy".into();
         write!(
             text,
-            "Everything arrived, but this computer was too busy to play it in time. Close other \
-             programs"
+            "No packets were lost, so the sender or this computer was too busy. Close other \
+             programs there"
         )
     };
     (text, data)

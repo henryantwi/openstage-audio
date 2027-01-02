@@ -7,6 +7,7 @@
 mod restart;
 mod screen;
 mod tones;
+mod trouble;
 
 use std::error::Error;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
@@ -28,6 +29,7 @@ use osa_transport::{DEFAULT_PORT, SEND_PORT, StreamConfig, stay_awake};
 
 use screen::{say, warn};
 use tones::Tones;
+use trouble::{Counts, Trouble};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -156,6 +158,14 @@ fn resolve(text: &str) -> Result<SocketAddr> {
     found.ok_or_else(|| format!("no address found for {text}").into())
 }
 
+fn sending_troubles(stats: &SendStats) -> Counts {
+    Counts {
+        unsent: stats.unsent.load(Relaxed),
+        pauses: stats.pauses.load(Relaxed),
+        ..Counts::default()
+    }
+}
+
 /// A device that is being captured. It stops when this is dropped.
 struct Capture {
     _stream: cpal::Stream,
@@ -226,8 +236,16 @@ impl Capture {
         let live = screen::can_replace();
         let (mut failed_before, mut unsent_before) = (0, 0);
         let mut log = Log::default();
+        let mut trouble_log = Trouble::new();
         while !ended() && self.fatal.get().is_none() {
             std::thread::sleep(Duration::from_millis(200));
+            if matches!(outlet, Outlet::Managed(_)) {
+                trouble_log.note(Counts {
+                    glitches: self.stats.glitches(),
+                    lost_ms: self.lost_ms() as u64,
+                    ..sending_troubles(sending)
+                });
+            }
             if !live {
                 log.note(outlet);
                 continue;
@@ -557,8 +575,12 @@ fn send_once(options: &Options, outlet: &Outlet, progress: &mut Progress) -> Res
             Some(capture) => capture.watch(&stats, outlet, ended),
             None => {
                 let mut log = Log::default();
+                let mut trouble = Trouble::new();
                 while !ended() {
                     log.note(outlet);
+                    if managed {
+                        trouble.note(sending_troubles(&stats));
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
