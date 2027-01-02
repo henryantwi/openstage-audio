@@ -516,5 +516,16 @@ impl<S: Screen> eframe::App for Window<S> {
         if let Some(place) = self.place.as_ref().filter(|_| self.remembers) {
             place.save(self.name);
         }
+        // A click can close the window before anybody heard that it worked.
+        let mut answered = false;
+        for (answer, then) in self.after.drain(..) {
+            if let Then::Say(reply) = then {
+                answered |= answer.send(reply).is_ok();
+            }
+        }
+        if answered {
+            // The answers leave on another thread, which ends with the program.
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
