@@ -1,10 +1,12 @@
 //! Saves how a system is set up, such as for a Sunday service, and brings that back.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use osa_control::MAX_PATCH;
-use osa_protocol::{SILENT, label_is_valid, name_is_valid};
+use osa_live::report::status_word;
+use osa_protocol::{SILENT, SinkStatus, label_is_valid};
 use serde::{Deserialize, Serialize};
 
 use crate::{Change, Id, Result, View};
@@ -104,7 +106,8 @@ impl Setup {
             patch: destination.patch.clone(),
             delay_ms: destination
                 .delay_ms
-                .filter(|_| destination.delay_can_be_changed),
+                .filter(|_| destination.delay_can_be_changed)
+                .filter(|&delay| delay >= destination.least_delay_ms),
         });
         let named = view
             .sources
@@ -141,8 +144,8 @@ impl Setup {
         let valid = setup.version == VERSION
             && names.into_iter().all(|name| label_is_valid(name))
             && setup.connections.iter().all(|connection| {
-                connection.patch.len() <= MAX_PATCH
-                    && name_is_valid(connection.source_name.as_deref().unwrap_or_default())
+                let source = connection.source_name.as_deref().unwrap_or_default();
+                connection.patch.len() <= MAX_PATCH && !source.contains(char::is_control)
             });
         if valid {
             Ok(setup)
@@ -192,6 +195,23 @@ impl Setup {
             };
             let patch_differs = now.patch != saved.patch;
             let needs_change = now.source != saved.source || patch_differs;
+            let source = saved.source.and_then(|id| view.source(id));
+            let is_missing = saved.source.is_some() && !source.is_some_and(|source| source.online);
+            if is_missing {
+                let missing = saved.source_name.as_deref().unwrap_or("its source");
+                let mut problem = format!("{missing} is not running");
+                if now.source != saved.source && now.is_playing() {
+                    problem += &format!(", so {} keeps what it plays", now.name);
+                    plan.problems.push(problem);
+                    continue;
+                }
+                plan.problems.push(problem);
+            }
+            if needs_change && now.status == status_word(SinkStatus::Manual) {
+                let problem = "only plays what its settings file says";
+                plan.problems.push(format!("{} {problem}", now.name));
+                continue;
+            }
             if needs_change && now.locked {
                 plan.problems.push(format!("{} is locked", now.name));
                 continue;
@@ -211,24 +231,33 @@ impl Setup {
                         .iter()
                         .map(|&ch| ch.checked_sub(1).unwrap_or(SILENT))
                         .collect(),
+                    expected_revision: None,
                 });
             }
-            if let Some(delay_ms) = saved.delay_ms
-                && now.delay_can_be_changed
+            let delay = saved.delay_ms.map(|delay| delay.max(now.least_delay_ms));
+            if let Some(delay_ms) = delay
                 && now.delay_ms != Some(delay_ms)
             {
-                plan.changes.push(Change::Delay {
-                    destination: saved.destination,
-                    delay_ms,
-                });
+                if now.locked {
+                    plan.problems.push(format!("{} is locked", now.name));
+                } else if now.delay_can_be_changed {
+                    plan.changes.push(Change::Delay {
+                        destination: saved.destination,
+                        delay_ms,
+                    });
+                } else {
+                    let problem = "has a waiting time that cannot be changed from here";
+                    plan.problems.push(format!("{} {problem}", now.name));
+                }
             }
         }
         for saved in &self.channel_names {
             let now = view.source(saved.source).filter(|source| source.online);
             let Some(now) = now else {
-                if !saved.names.is_empty() {
-                    plan.problems
-                        .push(format!("{} is not running", saved.source_name));
+                let name = &saved.source_name;
+                let known = plan.problems.iter().any(|p| p.starts_with(name.as_str()));
+                if !saved.names.is_empty() && !known {
+                    plan.problems.push(format!("{name} is not running"));
                 }
                 continue;
             };
@@ -236,9 +265,19 @@ impl Setup {
                 let mut names = saved.names.clone();
                 // Those that had no name then lose the one they have now.
                 names.resize(names.len().max(now.channel_names.len()), String::new());
+                let computer = view
+                    .computers
+                    .iter()
+                    .find(|c| c.device == saved.source.device);
+                if computer.is_some_and(|computer| computer.locked) {
+                    plan.problems.push(format!("{} is locked", now.computer));
+                    continue;
+                }
                 plan.changes.extend(Change::names(saved.source, 0, names));
             }
         }
+        let mut seen = HashSet::new();
+        plan.problems.retain(|problem| seen.insert(problem.clone()));
         plan
     }
 }

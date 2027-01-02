@@ -79,7 +79,8 @@ fn computers_are_paired_connected_and_disconnected() {
         let code = code_in(&text);
         stage_tool.works(&["code"], "", &[&code]);
         stage_tool.works(&["pair"], "", &["already has"]);
-        let wrong = code.replace(&code[..1], if code.starts_with('7') { "8" } else { "7" });
+        let other = if code.starts_with('7') { "8" } else { "7" };
+        let wrong = format!("{other}{}", &code[1..]);
         let typed = format!("y\n{wrong}\n{}\n", code.to_lowercase());
         let expected = [
             "with a system code: Stage",

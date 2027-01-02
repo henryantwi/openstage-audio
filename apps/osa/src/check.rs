@@ -1,7 +1,9 @@
 //! Looks for the usual reasons why computers do not find or hear each other.
 
+use std::time::{Duration, Instant};
+
 use osa_desk::firewall;
-use osa_desk::map::{look, silent, unique};
+use osa_desk::map::{silent, unique};
 use osa_live::{Computer, Desk, Port, adapters, device_id, load_code};
 use osa_transport::{DEFAULT_PORT, MIX_PORT, SEND_PORT};
 
@@ -68,7 +70,12 @@ pub fn check() -> Result<()> {
     let key = code.ok().flatten().map(|code| code.key());
     let paired = key.is_some();
     let mut desk = Desk::open(key)?;
-    look(&mut desk);
+    let started = Instant::now();
+    desk.run(Duration::from_secs(5), |controller| {
+        // Everyone who is there has had several chances to say so by then.
+        let long_enough = started.elapsed() > Duration::from_millis(2200);
+        long_enough && controller.found().all(|found| !found.records.is_empty())
+    });
     let me = device_id().unwrap_or(0);
     let found = desk.controller.found();
     let found = found.filter(|found| found.device_id != me);

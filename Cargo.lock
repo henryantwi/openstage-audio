@@ -2300,6 +2300,7 @@ dependencies = [
  "osa-transport",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
  "winreg",
 ]
 
@@ -2425,6 +2426,7 @@ dependencies = [
  "osa-desk",
  "osa-desktop",
  "osa-live",
+ "osa-transport",
  "serde",
  "serde_json",
  "sha2",

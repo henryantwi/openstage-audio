@@ -147,6 +147,13 @@ pub struct Destination {
     pub channels: u16,
     /// Such as `playing`.
     pub status: &'static str,
+    /// It is gone without having been closed, so something broke down.
+    pub lost: bool,
+    /// Its program runs, but has not said how it is doing.
+    #[serde(skip)]
+    pub(crate) silent: bool,
+    /// Counts the changes of what it plays.
+    pub revision: u32,
     /// The same in plain words.
     pub text: String,
     pub source: Option<Id>,
@@ -168,6 +175,8 @@ pub struct Destination {
     pub silent_ms: u32,
     /// Missing audio within the last minute.
     pub silent_ms_lately: u32,
+    pub packets_late_lately: u32,
+    pub packets_missing_lately: u32,
     pub longest_pause_ms: u16,
     pub played_seconds: u32,
 }
@@ -224,54 +233,63 @@ impl View {
 }
 
 /// What is remembered of things that are not there any more.
+/// Why a destination is not there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Gone {
+    Lost,
+    /// Somebody closed it.
+    Closed,
+    /// Its program runs, but does not answer yet.
+    Silent,
+}
+
 #[derive(Default)]
 pub(crate) struct Memory {
     computers: BTreeMap<u64, Computer>,
     sources: BTreeMap<Id, Source>,
     destinations: BTreeMap<Id, Destination>,
     histories: BTreeMap<Id, History>,
+    /// Of the programs of the destinations.
+    ports: BTreeMap<Id, u16>,
 }
 
-/// How much audio was missing during the last minute.
+/// How well audio arrived during the last minute.
 #[derive(Default)]
-struct History {
-    /// When, and how much there was until then.
-    silent: VecDeque<(f64, u32)>,
-    longest_pause: VecDeque<(f64, u16)>,
+struct History(VecDeque<(f64, Health)>);
+
+/// What went wrong during the last minute.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Lately {
+    silent_ms: u32,
+    packets_late: u32,
+    packets_missing: u32,
+    longest_pause_ms: u16,
 }
 
 /// For how long trouble is shown.
 const LATELY: f64 = 60.0;
 
 impl History {
-    /// Returns how much was missing lately, and the longest pause.
-    fn note(&mut self, now: f64, health: &Health) -> (u32, u16) {
-        if self
-            .silent
-            .back()
-            .is_some_and(|&(_, last)| last > health.silent_ms)
-        {
-            self.silent.clear(); // it was started again, and counts from 0
+    fn note(&mut self, now: f64, health: &Health) -> Lately {
+        let Self(seen) = self;
+        let again = |(_, last): &(f64, Health)| {
+            last.silent_ms > health.silent_ms || last.received > health.received
+        };
+        if seen.back().is_some_and(again) {
+            seen.clear(); // it was started again, and counts from 0
         }
-        self.silent.push_back((now, health.silent_ms));
-        self.longest_pause.push_back((now, health.longest_pause_ms));
-        while self
-            .silent
-            .front()
-            .is_some_and(|&(at, _)| now - at > LATELY)
-        {
-            self.silent.pop_front();
+        seen.push_back((now, *health));
+        while seen.front().is_some_and(|&(at, _)| now - at > LATELY) {
+            seen.pop_front();
         }
-        while self
-            .longest_pause
-            .front()
-            .is_some_and(|&(at, _)| now - at > LATELY)
-        {
-            self.longest_pause.pop_front();
+        let first = seen.front().map_or(*health, |&(_, first)| first);
+        let pauses = seen.iter().map(|(_, health)| health.longest_pause_ms);
+        Lately {
+            silent_ms: health.silent_ms - first.silent_ms,
+            packets_late: health.late.saturating_sub(first.late),
+            packets_missing: health.missing.saturating_sub(first.missing),
+            longest_pause_ms: pauses.max().unwrap_or(0),
         }
-        let first = self.silent.front().map_or(0, |&(_, silent)| silent);
-        let pauses = self.longest_pause.iter().map(|&(_, pause)| pause);
-        (health.silent_ms - first, pauses.max().unwrap_or(0))
     }
 }
 
@@ -301,7 +319,8 @@ impl Memory {
     }
 
     /// Takes over what is there now, and returns that with everything else it knows.
-    pub fn view(&mut self, map: &Map, me: u64, now: f64) -> View {
+    /// `left` says what became of the program at a port.
+    pub fn view(&mut self, map: &Map, me: u64, now: f64, left: &dyn Fn(u64, u16) -> Gone) -> View {
         for computer in self.computers.values_mut() {
             computer.online = false;
         }
@@ -310,9 +329,18 @@ impl Memory {
             source.levels_db.clear();
             source.listeners.clear();
         }
-        for destination in self.destinations.values_mut() {
+        for (id, destination) in &mut self.destinations {
+            let port = self.ports.get(id);
             (destination.online, destination.closed) = (false, false);
-            (destination.status, destination.text) = ("offline", "not running".into());
+            let gone = port.map_or(Gone::Lost, |&port| left(id.device, port));
+            destination.lost = gone == Gone::Lost;
+            destination.silent = gone == Gone::Silent;
+            destination.status = "offline";
+            destination.text = match gone {
+                Gone::Lost => "not there any more".into(),
+                Gone::Closed => "not running".into(),
+                Gone::Silent => "found, but it has not answered yet".into(),
+            };
             destination.levels_db.clear();
             destination.silent_ms_lately = 0;
         }
@@ -337,10 +365,11 @@ impl Memory {
                 device: sink.device_id,
                 number: sink.record.sink_id,
             };
+            self.ports.insert(id, sink.port);
             let history = self.histories.entry(id).or_default();
-            let lately = match &sink.health {
+            let lately = match sink.health.as_ref().filter(|_| !sink.closed) {
                 Some(health) => history.note(now, health),
-                None => (0, 0),
+                None => Lately::default(),
             };
             let destination = show_destination(id, sink, map, lately);
             self.destinations.insert(id, destination);
@@ -401,7 +430,7 @@ fn show_source(id: Id, source: &map::Source, map: &Map) -> Source {
     }
 }
 
-fn show_destination(id: Id, sink: &map::Sink, map: &Map, lately: (u32, u16)) -> Destination {
+fn show_destination(id: Id, sink: &map::Sink, map: &Map, lately: Lately) -> Destination {
     let record = &sink.record;
     let health = sink.health.unwrap_or_default();
     let wanted = map.wanted(record);
@@ -418,6 +447,9 @@ fn show_destination(id: Id, sink: &map::Sink, map: &Map, lately: (u32, u16)) -> 
         } else {
             status_word(record.status)
         },
+        lost: false,
+        silent: false,
+        revision: record.revision,
         text: map.describe(sink),
         source: record.wanted.map(Id::from),
         source_name: record.wanted.map(|_| wanted),
@@ -425,15 +457,17 @@ fn show_destination(id: Id, sink: &map::Sink, map: &Map, lately: (u32, u16)) -> 
         can_be_patched: sink.patch.is_some(),
         levels_db: levels_db(&sink.levels),
         delay_ms: sink.health.map(|health| health.delay_ms),
-        least_delay_ms: if record.sink_id == 0 { 5 } else { 20 },
+        least_delay_ms: crate::director::least_delay_ms(sink),
         delay_can_be_changed: health.adjustable,
         packets_received: health.received,
         packets_missing: health.missing,
         packets_late: health.late,
         packets_recovered: health.recovered,
         silent_ms: health.silent_ms,
-        silent_ms_lately: lately.0,
-        longest_pause_ms: lately.1,
+        silent_ms_lately: lately.silent_ms,
+        packets_late_lately: lately.packets_late,
+        packets_missing_lately: lately.packets_missing,
+        longest_pause_ms: lately.longest_pause_ms,
         played_seconds: health.played_seconds,
     }
 }
@@ -533,10 +567,13 @@ pub(crate) fn warnings(view: &View, map: &Map, silent: &[String]) -> Vec<Warning
                     "That is too long for any waiting time. Use a cable, or move closer to the \
                      Wi-Fi"
                 }
-            } else if destination.packets_late > 0 {
+            } else if destination.packets_late_lately > 0 {
                 "Raise the waiting time a little, or use a cable"
-            } else {
+            } else if destination.packets_missing_lately > 0 {
                 "The network loses packets. Use a cable if this goes on"
+            } else {
+                "No packets were lost, so one of the two computers was too busy. Close other \
+                 programs there"
             };
             warn(Level::Warning, "audio-missing", about, text, advice);
         }
@@ -547,6 +584,29 @@ pub(crate) fn warnings(view: &View, map: &Map, silent: &[String]) -> Vec<Warning
                 about,
                 format!("{about} runs an older version, so its channels cannot be patched"),
                 "Run the newest OpenStage Audio installer there",
+            );
+        }
+    }
+    // For those that are silent, there is another warning if that goes on.
+    let gone = |d: &&Destination| !d.online && !d.closed && !d.silent && d.source.is_some();
+    for destination in view.destinations.iter().filter(gone) {
+        let name = destination.name.as_str();
+        let source = destination.source_name.as_deref().unwrap_or_default();
+        if destination.lost {
+            warn(
+                Level::Error,
+                "destination-gone",
+                name,
+                format!("{name} played {source}, and is not there any more"),
+                "Look whether that computer is on, and whether it still has its network",
+            );
+        } else {
+            warn(
+                Level::Info,
+                "destination-closed",
+                name,
+                format!("{name} was closed, so it does not play {source}"),
+                "Open it again if it should play",
             );
         }
     }
@@ -646,18 +706,76 @@ mod tests {
     }
 
     #[test]
+    fn destinations_that_vanish_are_noticed() {
+        use osa_protocol::SinkRecord;
+        let mut map = Map::default();
+        map.sinks.push(crate::map::Sink {
+            name: "Studio/inputs".into(),
+            device_id: 2,
+            port: 7,
+            record: SinkRecord {
+                sink_id: 0,
+                channels: 2,
+                status: SinkStatus::Playing,
+                reason: Outcome::Ok,
+                locked: false,
+                revision: 1,
+                wanted: Some(osa_protocol::StreamRef {
+                    device_id: 1,
+                    stream_id: 0,
+                }),
+                wanted_name: "Stage".into(),
+            },
+            patch: None,
+            health: None,
+            levels: Vec::new(),
+            closed: false,
+        });
+        let mut memory = Memory::default();
+        let mut kinds = |map: &Map, gone: Gone| {
+            let left = |device, port| {
+                assert_eq!((device, port), (2, 7));
+                gone
+            };
+            let view = memory.view(map, 1, 0.0, &left);
+            let all = warnings(&view, map, &[]);
+            all.iter()
+                .map(|w| (w.kind, w.level))
+                .filter(|(kind, _)| kind.starts_with("destination"))
+                .collect::<Vec<_>>()
+        };
+        let nobody = Map::default();
+        assert_eq!(kinds(&map, Gone::Lost), []);
+        let lost = [("destination-gone", Level::Error)];
+        assert_eq!(kinds(&nobody, Gone::Lost), lost);
+        let closed = [("destination-closed", Level::Info)];
+        assert_eq!(kinds(&nobody, Gone::Closed), closed);
+        assert_eq!(kinds(&nobody, Gone::Silent), []);
+        assert_eq!(kinds(&map, Gone::Lost), []);
+    }
+
+    #[test]
     fn only_trouble_of_the_last_minute_counts() {
         let mut history = History::default();
-        let health = |silent_ms, longest_pause_ms| Health {
+        let health = |silent_ms, late, longest_pause_ms| Health {
             silent_ms,
+            late,
             longest_pause_ms,
             ..Health::default()
         };
-        assert_eq!(history.note(0.0, &health(500, 10)), (0, 10));
-        assert_eq!(history.note(1.0, &health(620, 300)), (120, 300));
-        assert_eq!(history.note(50.0, &health(620, 5)), (120, 300));
-        assert_eq!(history.note(70.0, &health(620, 5)), (0, 5));
+        let mut note = |now, health| {
+            let lately = history.note(now, &health);
+            (
+                lately.silent_ms,
+                lately.packets_late,
+                lately.longest_pause_ms,
+            )
+        };
+        assert_eq!(note(0.0, health(500, 7, 10)), (0, 0, 10));
+        assert_eq!(note(1.0, health(620, 9, 300)), (120, 2, 300));
+        assert_eq!(note(50.0, health(620, 9, 5)), (120, 2, 300));
+        assert_eq!(note(70.0, health(620, 9, 5)), (0, 0, 5));
         // The device was opened again.
-        assert_eq!(history.note(71.0, &health(0, 5)), (0, 5));
+        assert_eq!(note(71.0, health(0, 0, 5)), (0, 0, 5));
     }
 }

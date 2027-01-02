@@ -1,20 +1,14 @@
 //! Who is there, in a form that people can choose from.
 
-use std::time::{Duration, Instant};
-
 use std::net::SocketAddrV4;
 
 use osa_control::{Found, explain_sink, place, sink_name, stream_name};
-use osa_live::Desk;
+use osa_live::{Computer as Here, Desk};
 use osa_protocol::{
     Health, Level, LevelsOf, Outcome, Patch, Program, Record, SinkRecord, SinkStatus, StreamRef,
 };
 
 use crate::Id;
-
-/// Everyone who is there has had several chances to say so by then.
-const LEAST: Duration = Duration::from_millis(2200);
-const MOST: Duration = Duration::from_secs(5);
 
 /// Something that can be heard.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,15 +62,6 @@ pub struct Map {
     pub sinks: Vec<Sink>,
 }
 
-/// Waits until everyone has answered.
-pub fn look(desk: &mut Desk) -> Map {
-    let started = Instant::now();
-    desk.run(MOST, |controller| {
-        started.elapsed() > LEAST && controller.found().all(|found| !found.records.is_empty())
-    });
-    Map::new(&desk.controller.found().collect::<Vec<_>>())
-}
-
 /// Computers that were found, but have a program that does not answer.
 pub fn silent(desk: &Desk, me: u64) -> Vec<String> {
     let found = desk.controller.found();
@@ -93,21 +78,39 @@ pub fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
 }
 
 impl Map {
-    pub fn new(found: &[&Found]) -> Self {
+    /// Shows the programs that were found, and this computer even if it runs none.
+    pub fn new(found: &[&Found], here: Option<(u64, &Here)>) -> Self {
         let mut map = Self::default();
-        for program in found {
-            let twin = |other: &&Found| {
-                other.device_id != program.device_id
-                    && other.name.eq_ignore_ascii_case(&program.name)
+        let mut names: Vec<_> = found.iter().map(|f| (f.device_id, &f.name)).collect();
+        names.extend(here.map(|(device_id, here)| (device_id, &here.name)));
+        let unique = |device_id: u64, name: &str| {
+            let is_twin = |&(other, same): &(u64, &String)| {
+                other != device_id && same.eq_ignore_ascii_case(name)
             };
-            let mut computer = program.name.clone();
-            if found.iter().any(twin) {
-                computer = format!("{computer}#{:04x}", program.device_id >> 48);
+            if names.iter().any(is_twin) {
+                format!("{name}#{:04x}", device_id >> 48)
+            } else {
+                name.to_owned()
             }
+        };
+        for program in found {
+            let computer = unique(program.device_id, &program.name);
             map.add_computer(program, &computer);
             for record in &program.records {
                 map.add(program, &computer, record);
             }
+        }
+        if let Some((device_id, here)) = here
+            && !map.computers.iter().any(|c| c.device_id == device_id)
+        {
+            map.computers.push(Computer {
+                device_id,
+                name: unique(device_id, &here.name),
+                locked: here.locked,
+                version: Some(osa_control::version()),
+                address: None,
+                ports: Vec::new(),
+            });
         }
         map.sort();
         map
@@ -350,15 +353,22 @@ mod tests {
             program(2 << 48, "stage", vec![console()]),
             program(3 << 48, "Studio", vec![inputs]),
         ];
-        let map = Map::new(&found.iter().collect::<Vec<_>>());
+        let map = Map::new(&found.iter().collect::<Vec<_>>(), None);
         let names: Vec<_> = map.sources.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["Stage#0001/console", "stage#0002/console"]);
         assert_eq!(map.sinks[0].name, "Studio/inputs");
         let text = map.describe(&map.sinks[0]);
         assert_eq!(text, "playing stage#0002/console (locked)");
         // Once it is gone, the saved name has to do.
-        let map = Map::new(&[&found[2]]);
+        let here = Here {
+            name: "studio".into(),
+            locked: false,
+        };
+        let map = Map::new(&[&found[2]], Some((4 << 48, &here)));
         assert_eq!(map.wanted(&map.sinks[0].record), "Old/console");
+        // This computer runs nothing, and is called like the other one.
+        let names: Vec<_> = map.computers.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Studio#0003", "studio#0004"]);
     }
 
     #[test]

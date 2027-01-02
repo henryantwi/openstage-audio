@@ -243,6 +243,7 @@ fn connect() -> Result<()> {
                 source: Some(source.id),
                 source_name: Some(source.name.clone()),
                 patch: Vec::new(),
+                expected_revision: None,
             };
             println!("{}", director.change(change)?);
         }

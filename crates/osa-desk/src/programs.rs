@@ -1,6 +1,5 @@
 //! The programs of this computer: starts, stops and looks after them.
 
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -57,6 +56,22 @@ impl Sending {
         Ok(osa_live::write_file(&Self::path()?, &text)?)
     }
 
+    /// What a program sends that was started with these options. None if they say more
+    /// than can be chosen here.
+    pub fn of(options: &[String]) -> Option<Self> {
+        let mut sending = Self::default();
+        for option in options.chunks(2) {
+            let [name, value] = option else { return None };
+            match name.as_str() {
+                "--device" => sending.device = Some(value.clone()),
+                "--host" => sending.system = Some(value.clone()),
+                "--channels" => sending.channels = Some(value.parse().ok()?),
+                _ => return None,
+            }
+        }
+        Some(sending)
+    }
+
     pub fn options(&self) -> Vec<String> {
         let mut options = Vec::new();
         if let Some(device) = &self.device {
@@ -87,6 +102,25 @@ pub fn path_of(program: &str) -> Result<PathBuf> {
     }
 }
 
+/// The options that a running program was started with. Older versions do not say.
+pub fn options_of(report: &Report) -> Option<Vec<String>> {
+    serde_json::from_value(report.notes.get("options")?.clone()).ok()
+}
+
+/// Keeps what this program writes to for itself. Otherwise, a program that goes on when
+/// this one ends would hold it open, and whoever reads it would wait forever.
+#[cfg(windows)]
+fn keep_outputs() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: the handles are this program's own, and Windows refuses missing ones.
+        unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
 /// A program without a window of its own gets none from Windows either.
 fn hidden(command: &mut Command) {
     #[cfg(windows)]
@@ -106,6 +140,8 @@ pub fn launch(program: &str, options: &[String]) -> Result<()> {
     let mut command = Command::new(path_of(program)?);
     command.args(options);
     hidden(&mut command);
+    #[cfg(windows)]
+    keep_outputs();
     command.spawn()?;
     Ok(())
 }
@@ -115,7 +151,7 @@ pub fn start(program: &str, options: &[String]) -> Result<Report> {
     if running(program).is_some() {
         return Err(format!("{program} runs already").into());
     }
-    let _ = std::fs::remove_file(osa_live::stop_path(program)?);
+    osa_live::forget_stop(program);
     launch(program, options)?;
     let started = Instant::now();
     while started.elapsed() < START_TIMEOUT {
@@ -136,14 +172,14 @@ pub fn stop(program: &str) -> Result<()> {
     let started = Instant::now();
     while running(program).is_some() {
         if started.elapsed() > STOP_TIMEOUT {
+            // Or else it would stop much later, when nobody expects that any more.
+            osa_live::forget_stop(program);
             return Err(format!("{program} does not stop").into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    match std::fs::remove_file(osa_live::stop_path(program)?) {
-        Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
-        _ => Ok(()),
-    }
+    osa_live::forget_stop(program);
+    Ok(())
 }
 
 /// The devices that a program can use. This can take many seconds.
@@ -178,14 +214,11 @@ pub fn starts_with_windows(program: &str) -> bool {
 
 /// Starts a program with Windows, without a window for those that have none.
 pub fn start_with_windows(program: &str, options: &[String]) -> Result<()> {
-    let mut options: Vec<_> = options.iter().map(String::as_str).collect();
-    let mut path = path_of(program)?;
-    if program != PLAYER {
-        // It would show a console, which somebody would close sooner or later.
-        path = path_of("osa-controller")?;
-        options.splice(0..0, [LAUNCH, program]);
-    }
-    let line = autostart::command_line(&path.to_string_lossy(), &options)?;
+    let options: Vec<_> = options.iter().map(String::as_str).collect();
+    let path = path_of(program)?;
+    path_of("osa-controller")?;
+    let folder = path.parent().ok_or("its folder is missing")?;
+    let line = autostart::line_for(program, folder, &options)?;
     autostart::set(program, Some(&line))
 }
 
@@ -225,5 +258,8 @@ mod tests {
         };
         let expected = ["--device", "WING USB", "--host", "ASIO", "--channels", "48"];
         assert_eq!(sending.options(), expected);
+        assert_eq!(Sending::of(&sending.options()), Some(sending));
+        assert_eq!(Sending::of(&["--port".into(), "5".into()]), None);
+        assert_eq!(Sending::of(&["10.0.0.1".into()]), None);
     }
 }

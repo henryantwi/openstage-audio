@@ -8,20 +8,20 @@ use osa_control::{
     stream_name,
 };
 use osa_live::journal::{self, Severity};
-use osa_live::settings::Settings;
+use osa_live::settings::{Settings, Speakers, delay_of, save_delay};
 use osa_live::{
     Computer, Desk, Port, device_id, folder, load_code, load_connection, save_connection,
 };
 use osa_protocol::{
-    Connect, MAX_LABEL_LEN, MAX_NAME_LEN, Message, Outcome, Record, Setting, SinkRecord,
-    SinkStatus, label_is_valid, name_is_valid,
+    Connect, Health, MAX_LABEL_LEN, MAX_NAME_LEN, Message, Outcome, Record, SILENT, Setting,
+    SinkRecord, SinkStatus, label_is_valid, name_is_valid,
 };
 use osa_transport::{DEFAULT_PORT, MIX_PORT};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::map::{Map, Sink, silent};
-use crate::view::{Memory, Stranger, View, warnings};
+use crate::view::{Gone, Memory, Stranger, View, warnings};
 use crate::{Id, Result};
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,6 +54,10 @@ pub enum Change {
         /// each one plays the one with the same number.
         #[serde(default)]
         patch: Vec<u16>,
+        /// Only if the destination is still at this revision, so that this does not undo
+        /// what somebody else has done since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u32>,
     },
     Delay {
         destination: Id,
@@ -94,6 +98,8 @@ pub struct Done {
     pub change: Change,
     /// What happened, or why it did not.
     pub result: std::result::Result<String, String>,
+    /// The revision of the destination since then, if this connected one.
+    pub revision: Option<u32>,
 }
 
 struct Task {
@@ -123,6 +129,8 @@ pub struct Director {
     code_changed: Option<(SystemTime, u64)>,
     me: u64,
     memory: Memory,
+    /// What this computer is called, and whether it is locked.
+    here: Option<Computer>,
     /// This computer's own destinations whose programs are closed.
     closed: Vec<Sink>,
     looked: Instant,
@@ -145,6 +153,7 @@ impl Director {
             code_changed: None,
             me: device_id()?,
             memory: Memory::default(),
+            here: None,
             closed: Vec::new(),
             looked: Instant::now(),
             epoch: Instant::now(),
@@ -211,6 +220,16 @@ impl Director {
         while self.active.is_none()
             && let Some(task) = self.queue.pop_front()
         {
+            let mut task = task;
+            if let Change::Connect {
+                destination,
+                expected_revision: revision @ None,
+                ..
+            } = &mut task.change
+            {
+                let now = find(&self.map(), *destination).map(|sink| sink.record.revision);
+                *revision = now.ok();
+            }
             match self.start(&task.change) {
                 Ok(Start::Asked { success, about }) => {
                     self.active = Some(Active {
@@ -298,14 +317,20 @@ impl Director {
             .into_iter()
             .flat_map(Controller::found)
             .collect();
-        let mut map = Map::new(&found);
+        let here = self.here.as_ref().map(|here| (self.me, here));
+        let mut map = Map::new(&found, here);
+        let me = map.computers.iter().find(|c| c.device_id == self.me);
+        let me = me.map_or_else(String::new, |me| me.name.clone());
         for closed in &self.closed {
             let open = |sink: &Sink| {
                 let id = |sink: &Sink| (sink.device_id, sink.record.sink_id);
                 id(sink) == id(closed)
             };
             if !map.sinks.iter().any(open) {
-                map.sinks.push(closed.clone());
+                map.sinks.push(Sink {
+                    name: place(&me, &sink_name(closed.record.sink_id)),
+                    ..closed.clone()
+                });
             }
         }
         map.sort();
@@ -315,7 +340,21 @@ impl Director {
     pub fn view(&mut self) -> View {
         let map = self.map();
         let now = self.epoch.elapsed().as_secs_f64();
-        let mut view = self.memory.view(&map, self.me, now);
+        let desk = self.desk.as_ref();
+        let left = |device, port| {
+            let Some(controller) = desk.map(|desk| &desk.controller) else {
+                return Gone::Lost;
+            };
+            let id = (device, port);
+            if controller.found().any(|f| (f.device_id, f.port) == id) {
+                Gone::Silent
+            } else if controller.said_goodbye(device, port) {
+                Gone::Closed
+            } else {
+                Gone::Lost
+            }
+        };
+        let mut view = self.memory.view(&map, self.me, now, &left);
         view.has_code = self.has_code;
         view.problem.clone_from(&self.problem);
         let strangers = self
@@ -343,6 +382,10 @@ impl Director {
     }
 
     fn look_at_files(&mut self) {
+        // It can be unreadable for a moment, and then the last one counts.
+        if let Ok(here) = Computer::load() {
+            self.here = Some(here);
+        }
         self.closed = closed_sinks(self.me).unwrap_or_default();
     }
 
@@ -362,6 +405,10 @@ impl Director {
             None => return,
         };
         if let Some(active) = self.active.take() {
+            // Or else it would still be carried out when somebody comes back much later.
+            if let Some(desk) = &mut self.desk {
+                desk.controller.cancel();
+            }
             self.finish(active.task, result);
         }
     }
@@ -373,10 +420,17 @@ impl Director {
         };
         let data = json!({"change": task.change, "worked": result.is_ok()});
         journal::write(level, "change", message, data);
+        let revision = match &task.change {
+            Change::Connect {
+                expected_revision, ..
+            } if result.is_ok() => expected_revision.map(|revision| revision.wrapping_add(1)),
+            _ => None,
+        };
         self.done.push(Done {
             number: task.number,
             change: task.change,
             result,
+            revision,
         });
     }
 
@@ -417,20 +471,35 @@ impl Director {
                 source,
                 source_name,
                 patch,
-            } => self.connect(*destination, *source, source_name.as_deref(), patch),
+                expected_revision,
+            } => self.connect(
+                *destination,
+                *source,
+                source_name.as_deref(),
+                patch,
+                *expected_revision,
+            ),
             Change::Delay {
                 destination,
                 delay_ms,
             } => {
                 let map = self.map();
                 let sink = find(&map, *destination)?;
-                let least = if sink.record.sink_id == INPUTS { 5 } else { 20 };
+                let least = least_delay_ms(sink);
                 if !(least..=*DELAYS_MS.end()).contains(delay_ms) {
                     let most = DELAYS_MS.end();
                     return Err(format!("the waiting time can be {least} to {most} ms").into());
                 }
                 if sink.closed {
-                    return Err(format!("{} is closed", sink.name).into());
+                    if sink.record.locked {
+                        let why = explain_outcome(Outcome::Locked);
+                        return Err(format!("{} was not changed: {why}", sink.name).into());
+                    }
+                    save_delay(sink.record.sink_id, *delay_ms)?;
+                    let name = &sink.name;
+                    let text = format!("{name} will wait {delay_ms} ms when it is opened");
+                    self.look_at_files();
+                    return Ok(Start::Done(text));
                 }
                 let setting = Setting::Delay {
                     sink_id: sink.record.sink_id,
@@ -449,12 +518,10 @@ impl Director {
                     "not locked any more"
                 };
                 if device == self.me {
-                    let computer = Computer {
-                        locked,
-                        ..Computer::load()?
-                    };
-                    computer.save()?;
-                    return Ok(Start::Done(format!("{} is {state}", computer.name)));
+                    Computer::change(|computer| computer.locked = locked)?;
+                    self.look_at_files();
+                    let name = Computer::load()?.name;
+                    return Ok(Start::Done(format!("{name} is {state}")));
                 }
                 let (port, name) = self.program_of(device)?;
                 self.ask(device, port, Message::Set(Setting::Locked(locked)))?;
@@ -467,11 +534,8 @@ impl Director {
                 let name = name.trim();
                 check_name(name)?;
                 if *device == self.me {
-                    let computer = Computer {
-                        name: name.to_owned(),
-                        ..Computer::load()?
-                    };
-                    computer.save()?;
+                    Computer::change(|computer| name.clone_into(&mut computer.name))?;
+                    self.look_at_files();
                     return Ok(Start::Done(format!("This computer is now called {name}")));
                 }
                 let (port, old) = self.program_of(*device)?;
@@ -525,11 +589,18 @@ impl Director {
         source: Option<Id>,
         source_name: Option<&str>,
         patch: &[u16],
+        expected_revision: Option<u32>,
     ) -> Result<Start> {
         let map = self.map();
         let sink = find(&map, destination)?;
+        let expected_revision = expected_revision.unwrap_or(sink.record.revision);
         if patch.len() > MAX_PATCH {
             return Err("that patch has too many channels".into());
+        }
+        let too_high = |&channel: &u16| channel != SILENT && usize::from(channel) >= MAX_PATCH;
+        if patch.iter().any(too_high) {
+            let problem = format!("only the first {MAX_PATCH} channels of a source can be chosen");
+            return Err(problem.into());
         }
         if !patch.is_empty() && sink.patch.is_none() {
             let problem = "runs an older version, which cannot patch channels";
@@ -550,7 +621,11 @@ impl Director {
             (Some(source), _) => source.computer.clone(),
             (None, Some(name)) => {
                 let computer = name.rsplit_once('/').map_or(name, |(computer, _)| computer);
-                computer.to_owned()
+                let mut end = computer.len().min(MAX_NAME_LEN);
+                while !computer.is_char_boundary(end) {
+                    end -= 1;
+                }
+                computer[..end].to_owned()
             }
             (None, None) => sink.record.wanted_name.clone(),
         };
@@ -568,6 +643,10 @@ impl Director {
             String::new()
         };
         if sink.closed {
+            if expected_revision != sink.record.revision {
+                let why = explain_outcome(Outcome::Changed);
+                return Err(format!("{} was not changed: {why}", sink.name).into());
+            }
             change_closed(sink, source, computer, patch)?;
             self.look_at_files();
             return Ok(Start::Done(match name {
@@ -577,7 +656,7 @@ impl Director {
         }
         let message = Message::Connect(Connect {
             sink_id: sink.record.sink_id,
-            expected_revision: sink.record.revision,
+            expected_revision,
             source: source.map(Id::stream),
             name: computer,
             patch: patch.to_vec(),
@@ -594,6 +673,15 @@ fn find(map: &Map, id: Id) -> Result<&Sink> {
     let is_it = |sink: &&Sink| (sink.device_id, sink.record.sink_id) == (id.device, id.number);
     let sink = map.sinks.iter().find(is_it);
     sink.ok_or_else(|| "that is not running now".into())
+}
+
+/// The shortest delay that works there, as far as anybody knows.
+pub(crate) fn least_delay_ms(sink: &Sink) -> u16 {
+    let least = sink.health.map_or(0, |health| health.least_delay_ms);
+    match sink.record.sink_id {
+        INPUTS => least.max(*DELAYS_MS.start()),
+        _ => least.max(Speakers::LEAST_DELAY_MS),
+    }
 }
 
 /// Whether a computer can be called like this.
@@ -654,7 +742,12 @@ fn closed_sinks(me: u64) -> Result<Vec<Sink>> {
                 wanted_name: connection.wanted.map_or_else(String::new, |w| w.name),
             },
             patch: Some(connection.patch),
-            health: None,
+            health: delay_of(sink_id).map(|delay_ms| Health {
+                sink_id,
+                delay_ms,
+                adjustable: true,
+                ..Health::default()
+            }),
             levels: Vec::new(),
             closed: true,
         });

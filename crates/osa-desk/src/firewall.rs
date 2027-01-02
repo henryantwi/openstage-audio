@@ -39,6 +39,8 @@ pub struct Rule {
     /// Whether it is about only some ports, including kinds not known here.
     some_ports: bool,
     program: Option<String>,
+    /// The kinds of networks that it is for, such as `Public`. Empty means all.
+    networks: Vec<String>,
     name: String,
 }
 
@@ -55,6 +57,7 @@ pub fn parse(line: &str) -> Rule {
             "Dir" => rule.incoming = value == "In",
             "Protocol" => rule.protocol = Some(value.into()),
             "App" => rule.program = Some(value.to_lowercase()),
+            "Profile" => rule.networks.push(value.to_lowercase()),
             "Name" => rule.name = value.into(),
             // Ranges have a key of their own, LPort2_10.
             _ if key.starts_with("LPort") => {
@@ -116,7 +119,15 @@ pub fn judge(rules: &[Rule]) -> Verdict {
     }
     for rule in udp().filter(|rule| !rule.allows && rule.is_about_us()) {
         if (FIRST..=LAST).any(|port| rule.covers(port)) {
-            let program = rule.program.as_deref().unwrap_or("every program");
+            let mut program = rule
+                .program
+                .as_deref()
+                .unwrap_or("every program")
+                .to_owned();
+            // Whether that matters depends on the network that this computer is in now.
+            if !rule.networks.is_empty() && rule.networks.len() < 3 {
+                program += &format!(" on {} networks", rule.networks.join(" and "));
+            }
             problems.push(format!(
                 "The firewall rule \"{}\" blocks {program}, and blocking wins over \
                  allowing. Somebody probably clicked Cancel when Windows asked. Delete \

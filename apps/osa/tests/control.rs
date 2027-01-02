@@ -49,7 +49,7 @@ fn a_script_can_change_everything() {
         tool.works(
             &["patch", "stage"],
             "",
-            &["1 plays 2 (Bass DI)", "2 plays off"],
+            &["1 plays 2 (Bass DI)", "2 is off"],
         );
         tool.works(&["delay", "stage", "80"], "", &["waits 80 ms"]);
         tool.fails(&["delay", "stage", "3"], "", "20 to 500");

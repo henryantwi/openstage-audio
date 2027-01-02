@@ -119,26 +119,26 @@ pub fn list(out: Out) -> Result<()> {
 /// How everything is doing, after watching it for a while.
 pub fn status(out: Out, seconds: u64) -> Result<()> {
     let (mut director, mut view) = open(out)?;
-    if seconds > 0 {
-        out.say(&format!("Watching for {seconds} seconds...\n"));
-        let end = Duration::from_secs(seconds);
-        let mut next = std::time::Instant::now();
-        director.run(end, |director| {
-            if next.elapsed() > Duration::from_secs(1) {
-                next = std::time::Instant::now();
-                view = director.view();
-            }
-            false
-        });
-        view = director.view();
-    }
+    out.say(&format!("Watching for {seconds} seconds...\n"));
+    let mut next = std::time::Instant::now();
+    director.run(Duration::from_secs(seconds), |director| {
+        // What is missing only shows when it is compared with a moment ago.
+        if next.elapsed() > Duration::from_millis(500) {
+            next = std::time::Instant::now();
+            view = director.view();
+        }
+        false
+    });
+    view = director.view();
     let programs = ["driver", "osa-send", "osa-listen"];
     let programs: Vec<_> = programs
         .into_iter()
         .filter_map(osa_live::report::running)
         .collect();
     if out.json {
-        return out.data(&json!({"system": view, "programs_here": programs}));
+        return out.data(&json!({
+            "watched_seconds": seconds, "system": view, "programs_here": programs
+        }));
     }
     for source in &view.sources {
         println!("{}: {}", source.name, describe(source));
@@ -165,7 +165,7 @@ pub fn status(out: Out, seconds: u64) -> Result<()> {
         println!("{}. {}.", warning.text, warning.advice);
     }
     if view.warnings.is_empty() {
-        println!("No problems.");
+        println!("No problems right now.");
     }
     Ok(())
 }
@@ -227,6 +227,7 @@ pub fn connect(out: Out, source: Option<&str>, destination: Option<&str>) -> Res
         source: Some(source.id),
         source_name: None,
         patch: Vec::new(),
+        expected_revision: None,
     })?;
     if destination.closed {
         return out.done(&format!("Saved. {done}"));
@@ -288,6 +289,7 @@ pub fn disconnect(out: Out, destination: Option<&str>) -> Result<()> {
         source: None,
         source_name: None,
         patch: Vec::new(),
+        expected_revision: None,
     })?)
 }
 
@@ -324,6 +326,7 @@ pub fn patch(out: Out, destination: &str, changes: &[&str]) -> Result<()> {
         source: Some(id),
         source_name: destination.source_name.clone(),
         patch,
+        expected_revision: None,
     })?;
     if let Some(channels) = beyond {
         done += &format!(". It has {channels} channels, so those above are silent");
@@ -339,14 +342,14 @@ fn show_patch(out: Out, destination: &Destination, source: Option<&Source>) -> R
     println!("{}: {}\n", destination.name, destination.text);
     let silent = source.map_or(u16::MAX, |source| source.channels.max(1));
     for (channel, from) in patch.iter().enumerate() {
-        let from = match from.filter(|&from| from < silent) {
-            None => "off".to_owned(),
+        let what = match from.filter(|&from| from < silent) {
+            None => "is off".to_owned(),
             Some(from) => match source.and_then(|source| source.channel_name(from)) {
-                Some(name) => format!("{} ({name})", from + 1),
-                None => (from + 1).to_string(),
+                Some(name) => format!("plays {} ({name})", from + 1),
+                None => format!("plays {}", from + 1),
             },
         };
-        println!("  {:>3} plays {from}", channel + 1);
+        println!("  {:>3} {what}", channel + 1);
     }
     Ok(())
 }

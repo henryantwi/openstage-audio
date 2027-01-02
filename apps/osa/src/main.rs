@@ -25,7 +25,7 @@ Start here, on each computer:
 
 Then, on any of them:
   osa list                   Show all computers, and who hears whom
-  osa status [seconds]       Show how well it works, and what is wrong
+  osa status [seconds]       Watch for 3 seconds or longer, and show what is wrong
   osa connect                Choose what a computer plays. It remembers that
   osa disconnect             Make a computer play nothing
 
@@ -93,12 +93,8 @@ impl Out {
 
 fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
-    // Options of a program that is started with Windows are not for us.
-    let ours = arguments.first().is_none_or(|first| first != "autostart");
-    let json = ours && arguments.iter().any(|argument| argument == "--json");
-    if ours {
-        arguments.retain(|argument| argument != "--json");
-    }
+    let json = arguments.iter().any(|argument| argument == "--json");
+    arguments.retain(|argument| argument != "--json");
     match run(Out { json }, &arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -123,7 +119,7 @@ fn run(out: Out, arguments: &[String]) -> Result<()> {
         ["pair", "--new"] => pair::pair(true),
         ["code"] => pair::show(),
         ["list"] => connect::list(out),
-        ["status"] => connect::status(out, 0),
+        ["status"] => connect::status(out, 3),
         ["status", seconds] => connect::status(out, seconds.parse()?),
         ["connect"] => connect::connect(out, None, None),
         ["connect", source, destination] => connect::connect(out, Some(source), Some(destination)),
@@ -176,6 +172,10 @@ fn run(out: Out, arguments: &[String]) -> Result<()> {
         ] => window::window(out, name, words),
         ["autostart"] => {
             let lines = autostart::list()?;
+            if out.json {
+                let show = |(program, line)| json!({"program": program, "command": line});
+                return out.data(&lines.into_iter().map(show).collect::<Vec<_>>());
+            }
             for (_, line) in &lines {
                 println!("Starts with Windows: {line}");
             }
@@ -186,11 +186,13 @@ fn run(out: Out, arguments: &[String]) -> Result<()> {
         }
         ["autostart", "off"] => {
             autostart::off()?;
-            println!("Nothing of OpenStage Audio starts with Windows any more.");
-            Ok(())
+            out.done("Nothing of OpenStage Audio starts with Windows any more")
         }
         ["autostart", program, options @ ..] => {
             let line = autostart::on(program, options)?;
+            if out.json {
+                return out.done(&line);
+            }
             println!("From now on, this starts with Windows:\n  {line}");
             Ok(())
         }
@@ -203,16 +205,12 @@ fn rename(out: Out, name: &str) -> Result<()> {
     let name = name.trim();
     osa_desk::check_name(name)
         .map_err(|problem| format!("{problem}. Put it in quotes if it has spaces"))?;
-    let mut computer = Computer::load()?;
-    computer.name = name.to_owned();
-    computer.save()?;
+    Computer::change(|computer| name.clone_into(&mut computer.name))?;
     out.done(&format!("This computer is now called {name}"))
 }
 
 fn lock(out: Out, locked: bool) -> Result<()> {
-    let mut computer = Computer::load()?;
-    computer.locked = locked;
-    computer.save()?;
+    Computer::change(|computer| computer.locked = locked)?;
     out.done(if locked {
         "Locked. What this computer plays cannot be changed until \"osa unlock\""
     } else {
