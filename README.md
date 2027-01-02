@@ -12,15 +12,49 @@ It can also carry the DAW's stereo mix to a third computer, for streaming:
 The computers find each other, remember who plays what, and connect again by themselves after
 a restart.
 
-**Status:** phase 8. OSA can capture every input channel of an audio device, send it over a
+**Status:** phase 9. OSA can capture every input channel of an audio device, send it over a
 network, ask again for packets that get lost, and play what arrives through an ASIO device that
-DAWs can record from. That device can send the DAW's stereo mix to another computer. OSA has
-not been tried with a WING, with OBS, or for several hours, and finding and connecting has only
-been tested on one computer.
+DAWs can record from. That device can send the DAW's stereo mix to another computer. Two laptops
+have done all of this over Wi-Fi. OSA has not been tried with a WING, with OBS, or for several
+hours.
+
+![The patch page of the OSA Controller](docs/images/patch.png)
+
+## The programs
+
+| Program | What it is for |
+|---|---|
+| **OSA Controller** | Connects the computers, patches channels on a grid, names them, saves setups, and shows problems. It only gives instructions, so closing it never stops the audio |
+| **OSA Virtual Soundcard** | The "OpenStage Audio" device of a DAW, with 48 inputs and a stereo mix out, and a window for its settings |
+| `osa-send` | Sends a console or another audio device. The Controller starts and stops it |
+| `osa-listen` | Plays the mix, so OBS can stream it. The Controller starts and stops it too |
+| `osa` | Does everything from a command line, also as JSON for scripts |
+
+One installer sets up all of them. The [installation guide](docs/install.md) goes through it step
+by step. To build the installer yourself, see [below](#build-the-installer).
+
+## Build the installer
+
+Needs Rust 1.95 or later and the Visual Studio C++ build tools, and the two downloads that are
+listed in the next section.
+
+    ./scripts/build-installer.ps1 -LibClang <folder> -AsioSdk <folder>
+
+This makes `dist/OpenStage Audio Setup.exe`. It is not signed, so Windows warns about it on other
+computers. Read [the licence notes](#licence) before you give it to others.
+
+To try the windows without any equipment, start three pretend computers that play test tones, and
+then open the Controller for one of them:
+
+    cargo run -p osa-desk --example practice -- practice
+
+    $env:OSA_TEST_NETWORK = "47990"; $env:OSA_FOLDER = "$PWD\practice\Studio"
+    cargo run -p osa-desktop --bin osa-controller
 
 ## List your audio devices
 
-Needs Rust 1.88 or later and, on Windows, the Visual Studio C++ build tools.
+Everything but the windows and the installer builds with Rust 1.88. On Windows, it also needs the
+Visual Studio C++ build tools.
 
     cargo run -p osa-devices
 
@@ -58,7 +92,9 @@ Add `--help` for all options.
 If the linker reports `LNK1104: cannot open file`, the folder path is probably too
 long for Windows. Move the project somewhere shorter, such as `C:\dev\osa`.
 
-## Install the OpenStage Audio device
+## Install the OpenStage Audio device by hand
+
+The installer does this for you. This is for trying a driver that you just built.
 
 The driver gives a DAW 48 inputs at 48 kHz, which play the audio this computer receives.
 Its 2 outputs are for the DAW's stereo mix, which can go to another computer (see below).
@@ -72,10 +108,11 @@ Build it, then install it from PowerShell running as administrator:
 computers on the same local network. Leave it out to manage the firewall yourself.
 
 Choose "OpenStage Audio" as the ASIO device in a 64-bit DAW, then connect it to the computer
-with the console (see below). Close `osa-receive` first, since only one program can use a port
+with the console in the Controller. Close `osa-receive` first, since only one program can use a port
 at a time.
 
-The DAW's ASIO configuration button opens the settings file, where you can change:
+The DAW's ASIO configuration button opens the window with its settings, or the settings file if
+the window is not installed. The file has these:
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -85,9 +122,9 @@ The DAW's ASIO configuration button opens the settings file, where you can chang
 | `from` | as connected | Only play audio from this address, and ignore `osa connect` for the inputs |
 | `send_to` | as connected | Always send outputs 1 and 2 to this address as well |
 
-Reopen the audio device to apply changes. While the DAW runs, `status.txt` in the same
-folder (`%LOCALAPPDATA%\OpenStage Audio`) shows who it is connected to, lost packets, gaps and
-the difference between the two computers' clocks.
+The delay can change while it plays. Reopen the audio device to apply other changes. While the
+DAW runs, `status.txt` in the same folder (`%LOCALAPPDATA%\OpenStage Audio`) shows who it is
+connected to, lost packets, gaps and the difference between the two computers' clocks.
 
 When packets are lost, the driver asks the sender for them again. If the status says that
 this is not working, check that both computers run the same version of OSA. If the receiving
@@ -97,7 +134,10 @@ To remove the driver and the firewall rule:
 
     ./scripts/install-driver.ps1 -Uninstall
 
-## Connect the computers
+## From the command line
+
+The Controller can do all of this with a few clicks. This is for scripts, and for computers
+without a screen.
 
 Build the tool, and the program that plays the mix on the streaming computer:
 
@@ -146,12 +186,20 @@ More that it can do:
 | Command | What it does |
 |---|---|
 | `osa list` | Shows every computer, what it offers and who hears whom |
+| `osa status` | Shows how well the audio arrives, and what is wrong |
 | `osa disconnect` | Makes a computer play nothing |
+| `osa patch studio 1=5 3-8=17-22` | Patches single channels: input 1 plays channel 5, and inputs 3 to 8 play channels 17 to 22. `osa patch studio` shows all of them |
+| `osa label stage 1 Kick Snare` | Names channels, here 1 and 2 |
+| `osa setup save "Sunday service"` | Saves how everything is connected. `osa setup apply "Sunday service"` brings it back |
+| `osa delay studio 200` | Changes how long a computer waits for late audio |
 | `osa name Stage` | Changes what the others call this computer |
-| `osa lock` | Stops other computers from changing this one's connections, for example during a show. `osa unlock` allows it again |
+| `osa lock` | Stops everyone from changing this computer by accident, for example during a show. `osa unlock` allows it again |
+| `osa logs` | Shows what happened on this computer |
 | `osa check` | Looks for problems with the network and the firewall |
 | `osa autostart osa-send --device wing --host asio` | Starts a program when you sign in to Windows. It starts the one in the same folder as `osa` |
 | `osa pair --new` | Replaces the system code, for example when someone should no longer have it |
+
+With `--json`, `osa` answers with JSON. See [Logs and scripts](docs/scripting.md).
 
 **About security.** The code proves who gives instructions, and who may receive audio. It does
 not hide the audio, which is not encrypted, so only use a network you trust. A computer that
@@ -217,6 +265,7 @@ ASIO is a trademark of Steinberg Media Technologies GmbH.
 ## Documents
 
 - [Installation guide](docs/install.md), for up to three computers
+- [Logs and scripts](docs/scripting.md), to read what happened and to control everything
 - [Roadmap](docs/roadmap.md)
 - [Progress since the original brief](docs/progress.md)
 - [OSA Protocol specification](docs/protocol.md)

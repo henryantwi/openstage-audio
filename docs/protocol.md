@@ -342,6 +342,9 @@ forget those, or any that is still in use.
 | 6 | Get state | Controller | None |
 | 7 | State | Any program | See below |
 | 8 | Connect | Controller | See below |
+| 9 | Get labels | Controller | Stream ID (2), first channel (2) |
+| 10 | Labels | Source | See below |
+| 11 | Set | Controller | See below |
 
 Bodies may be longer than this in later versions. Receivers ignore what follows.
 
@@ -392,7 +395,7 @@ The **destination** decides what it plays, saves that, and keeps asking for it. 
 | 1 | Unknown | There is no such stream or destination |
 | 2 | Busy | It already serves as many destinations as it can |
 | 3 | Changed | Somebody else changed the connection in the meantime |
-| 4 | Locked | The computer does not let others change it |
+| 4 | Locked | Nothing about the computer can be changed until somebody unlocks it |
 | 5 | Manual | Its settings file decides what it plays |
 | 6 | Protected | It leads into a mixing console, which has to be allowed there |
 | 7 | Unsupported | This version cannot do that |
@@ -409,12 +412,57 @@ The **destination** decides what it plays, saves that, and keeps asking for it. 
 | 4 | 4 | The revision of the destination that the controller has seen |
 | 8 | 8 | Device ID of the source, or 0 to disconnect |
 | 16 | 2 | Stream ID of the source |
-| 18 | 2 | Number of patches. Reserved: the answer to any but 0 is Unsupported |
+| 18 | 2 | Number of channels in the patch |
 
-The name of the source's computer follows. The destination **must** save the connection
+The name of the source's computer follows, and then the **patch**. That has 2 bytes for each
+channel of the destination: the channel of the source that it plays, where the first one is 0,
+or `0xFFFF` for silence. Channels beyond its end are silent. An empty patch means that each
+channel plays the one with the same number. All channels of a destination come from one source.
+
+The destination **must** save the connection
 before it answers with State. It **must** refuse with Changed if its revision is another one,
 so that two people do not undo each other's work without noticing. If it already is connected
-that way, it answers OK, since the first answer may have been lost.
+that way, with the same patch, it answers OK, since the first answer may have been lost. A new
+patch for the same source **should** take effect without a gap in the audio.
+
+### Set
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 2 | What to change |
+| 2 | 2 | Which one |
+| 4 | 2 | Value |
+
+| What | Meaning | Which one | Value | What follows |
+|---|---|---|---|---|
+| 1 | The computer's name | 0 | 0 | The name |
+| 2 | The lock | 0 | 1 to lock, 0 to unlock | |
+| 3 | How long a destination holds audio | Destination ID | Milliseconds | |
+| 4 | Names of channels | Stream ID | The first channel, from 0 | Names, as in Labels |
+
+The program **must** save the change before it answers with State. The answer is Unsupported
+for a value that it cannot use, such as a delay that is too short for its audio device. If
+everything is that way already, the answer is OK.
+
+While a computer is **locked**, it answers Locked to each Connect and Set that would change
+something, except to the one that unlocks it. The lock is against accidents. It does not keep
+out anybody who has the system code, because they can unlock it.
+
+### Labels
+
+Channels have names of at most 31 bytes, such as "Lead vocal". The computer that the channels
+come from keeps them, so that everybody sees the same ones.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | Counter of the packet that this answers |
+| 4 | 4 | Revision of the names |
+| 8 | 2 | Stream ID |
+| 10 | 2 | The first channel, from 0 |
+| 12 | 2 | Number of names |
+
+The names follow, each after its length in 1 byte. A source sends as many as fit in the packet.
+The controller asks for the rest, until it gets none. A channel without a name has an empty one.
 
 ### State
 
@@ -433,8 +481,32 @@ Each record has a kind (2 bytes), the length of what follows (2 bytes), and then
 | 2 | Source | Stream ID (2), channels (2), flags (2, where 1 means running), reserved (2), sample rate (4), name |
 | 3 | Destination | Destination ID (2), channels (2), status (2), outcome (2), revision (4), flags (2, where 1 means locked), stream ID (2) and device ID (8) of the source or 0, name of its computer |
 | 4 | Listener | Stream ID (2), destination ID (2), device ID (8) of somebody who gets a stream |
+| 5 | Patch | Destination ID (2), and its patch, as in Connect |
+| 6 | Levels | 0 for a stream or 1 for a destination (2), its ID (2), and 1 byte for each channel |
+| 7 | Health | See below |
+| 8 | Program | Version (3 x 2), flags (2, where 1 means locked), revision of the channel names (4) |
 
-Receivers skip kinds that they do not know.
+Receivers skip kinds that they do not know. A program that does not send a Patch for a
+destination cannot patch it.
+
+A level is the highest one of the last second, in half decibels below full scale, where 255 is
+complete silence.
+
+| Offset in Health | Size | Field |
+|---|---|---|
+| 0 | 2 | Destination ID |
+| 2 | 2 | How long it holds audio before playing it, in milliseconds |
+| 4 | 2 | Flags, where 1 means that others can change this |
+| 6 | 2 | The longest time without a packet in the last 10 seconds, in milliseconds |
+| 8 | 4 | Packets received |
+| 12 | 4 | Packets missing |
+| 16 | 4 | Packets that came too late |
+| 20 | 4 | Packets that came after asking again |
+| 24 | 4 | Milliseconds of missing audio |
+| 28 | 4 | Jumps, where it could not go on smoothly |
+| 32 | 4 | Seconds played |
+
+The counters start at 0 whenever the audio device of the destination does.
 
 The status of a destination is 0 if it is not connected, 1 while it looks for its source, 2
 while audio arrives, 3 if the source's device is not running, 4 if no audio arrives although
@@ -454,7 +526,8 @@ What it does not protect:
 - **Audio is neither encrypted nor signed.** Whoever can see the network can listen. Whoever
   can send packets with a false address on it can also disturb the audio. A mixing console's
   inputs will need signed audio before OSA sends any there.
-- Names of computers can be read by everyone.
+- Everybody on the network can read the names of computers and channels, and everything else
+  that the computers tell each other.
 - Everyone who has the code can do everything. Giving a computer away means making a new
   code on the others.
 

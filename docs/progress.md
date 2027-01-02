@@ -1,6 +1,6 @@
 # OpenStage Audio: progress since the brief
 
-**Date:** 1 January 2027
+**Date:** 2 January 2027
 
 This is for the Claude chat that wrote `openstage_audio_project_brief.md` (version 0.1.0-draft,
 30 December 2026). It covers what has been built since, what the tests showed, and where the
@@ -15,12 +15,18 @@ The software for capturing a real device and sending it is also built. It has on
 on one computer, using the laptop's microphone and a stand-in for the console: our own ASIO
 driver playing test tones.
 
-The DAW's stereo mix can now go to a third computer, for streaming with OBS. That has also only
-been tested on one computer, and not with OBS itself.
+The DAW's stereo mix goes back over the network to the computer that streams. Two laptops have done
+this over Wi-Fi: 8 channels one way into Reaper, and Reaper's mix the other way. The Wi-Fi of one
+laptop stops for up to 3 seconds now and then, which can be heard. OBS has not been tried.
 
-The computers now find each other, and a system code keeps others out. Each one remembers what
-it plays and connects again by itself. Restarts have been tested with three pretend computers
-inside one real one. Pulled cables and new addresses have only been simulated.
+The computers find each other, and a system code keeps others out. Each one remembers what it
+plays and connects again by itself.
+
+Everything has windows now. **OSA Controller** patches any channel to any input on a grid, names
+channels, saves setups, locks computers and explains problems. **OSA Virtual Soundcard** has the
+settings of the ASIO device. One installer sets up everything. These have been tried on one
+computer, with three pretend ones inside it. The installer has only been tried in a practice
+folder.
 
 There is no deadline. The plan is to build everything, one phase at a time.
 
@@ -36,7 +42,11 @@ It is a Rust workspace for Windows 11. Sending and the ASIO device are 48 kHz on
 | `osa-receive` | Test receiver: checks or saves what arrives, and reports loss and delay |
 | `osa_asio.dll` | The "OpenStage Audio" ASIO device: 48 inputs, and 2 outputs for the DAW's mix, which it can send to another computer. It receives the network audio itself, so there is no separate receiver program |
 | `osa-listen` | Plays the DAW's mix on the streaming computer, in a window that OBS can capture |
-| `osa` | Gives the computers their system code, lists them, and connects one to another. The OSA Controller will do the same with a window |
+| `osa-controller` | The OSA Controller: a patch grid, channel names, computers, problems, saved setups and a log. It only gives instructions |
+| `osa-soundcard` | The window with the settings and state of the ASIO device |
+| `osa-setup` | The installer, which also updates and removes everything |
+| `osa` | Does all of this from a command line, also with JSON for scripts. It can operate the windows too |
+| `docs/scripting.md` | How to read the logs and control everything from a script |
 | `docs/protocol.md` | The OSA Protocol version 1 (draft) specification, with test vectors |
 
 ## Phases
@@ -52,9 +62,9 @@ The phases were reordered, so **the numbers differ from the brief's**:
 | 4 Network transport | 3 | Built. Works with the sender on Wi-Fi and the receiver on Ethernet. Still needs a run with both on Ethernet |
 | 5 Receiver engine | 4 | Done |
 | 6 End to end, WING to Reaper | The MVP | Software built. Needs the WING and a run of several hours |
-| 7 Stereo mix out | Part of 8 | Software built, and tested on one computer. Needs a run between two, with Reaper and OBS |
-| 8 Finding and connecting | 6.11 | Software built, and tested on one computer. Needs a run between two or three |
-| 9 OSA Controller | 7 | Next. A patchbay with a grid, like Dante Controller |
+| 7 Stereo mix out | Part of 8 | Works between two laptops, from Reaper. Needs a run with OBS, without the Wi-Fi's pauses |
+| 8 Finding and connecting | 6.11 | Works between two laptops. Needs a run with three |
+| 9 OSA Controller | 7 | Software built, and tested on one computer. Needs to be installed and used on two |
 | 10 Virtual soundcheck | Part of 8 | Not started. 48 channels from the DAW back to the WING |
 | 11 Windows sound device | Rest of 6 | Not started. Needs a driver signed by Microsoft |
 | 12 Hardening | 9 | Not started |
@@ -89,6 +99,10 @@ The brief's phase 5, using an existing virtual device, was skipped.
 | The DAW's stereo mix through a bad network (8% lost), one computer, 35 seconds | 3,147 packets lost, all recovered, no breaks in the sound |
 | 48 channels captured through ASIO, then a deliberately bad network (about 9% lost), to our driver, 4 runs of 10 seconds | No silence. Similar runs had 0 to 2 ms each |
 | Both laptops on Wi-Fi, 30 seconds, before lost packets were sent again | 92% lost, cause not found |
+| Two laptops on Wi-Fi, 8 channels there and the mix back, mix held for 200 ms, 288 seconds | 2.7 seconds of silence. 2,136 packets late, 519 missing, 479 recovered |
+| The same, held for 500 ms, 403 seconds, with the sender stopped and started again on purpose | 5.4 seconds of silence, and the connection came back by itself |
+| The same, held for 500 ms, 279 seconds | 3.8 seconds of silence. 2,171 packets late, 307 missing |
+| The Wi-Fi of each laptop, measured with ping for about 2 minutes | One: nothing over 23 ms. The other: 11 answers over 200 ms, the slowest 3 seconds. That explains the silence above |
 | Sender stopped and started again, pretend computers on one real one | Sound back about 1 second after it started |
 | DAW stopped and started again, the same way | Sound back after about 1 second |
 | The mix as OBS would capture it from `osa-listen`, the same way, 18 seconds | No breaks in the sound |
@@ -105,8 +119,9 @@ two-laptop recordings were not checked sample by sample.
 - Runs of several hours. The longest between two laptops is about 8 minutes.
 - All 48 inputs recorded at once in Reaper. Only inputs 1, 2 and 48 have been.
 - Real sound, rather than test tones, between the two laptops.
-- The stereo mix between two computers, from Reaper itself, and into OBS.
-- Finding and connecting between real computers, with real firewalls and routers.
+- The stereo mix in OBS, and between two computers without gaps.
+- The installer on a real computer, and the Controller between two.
+- More than two computers.
 - Separate channels from real hardware. The microphone's 4 channels are identical.
 - Both laptops on wired Ethernet. The sending laptop has no Ethernet port, so it needs an adapter.
 - Total delay from console to DAW. The driver holds audio for 100 ms by default, and the
@@ -117,7 +132,8 @@ Other limits:
 - **The mix can only be heard through `osa-listen`**, not by choosing OSA as a microphone in a
   Windows program. That is phase 11.
 - Nothing goes back to the WING yet.
-- Channels cannot be rearranged or named yet: console channel 1 is always input 1. That is phase 9.
+- All inputs of a DAW come from one console. Mixing channels of two consoles is not possible.
+- The programs are not signed, so Windows warns before it runs the installer.
 - At most 4 computers can play the same audio.
 - Instructions are authenticated, but the audio itself is neither authenticated nor encrypted.
 
@@ -138,10 +154,9 @@ Steinberg's ASIO SDK have to follow its terms too (GPLv3, or a signed agreement)
 
 ## Next steps
 
-1. Send the microphone's sound to Reaper on the second laptop.
-2. Get a USB-to-Ethernet adapter, and repeat the test with both laptops wired,
-   recording all 48 inputs in Reaper.
+1. Install the new version on both laptops, and connect them in the Controller.
+2. Get a USB-to-Ethernet adapter, and repeat the test with both laptops wired, recording all 48
+   inputs in Reaper.
 3. Connect the WING, record every channel, then run for several hours.
-4. Play Reaper's mix on a second computer, and capture it in OBS.
-5. Connect the computers with `osa connect`, then restart each and pull its cable.
-6. Start phase 9, the OSA Controller.
+4. Capture Reaper's mix in OBS on the streaming computer.
+5. Start phase 10, the virtual soundcheck.
