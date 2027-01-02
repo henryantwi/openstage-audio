@@ -9,9 +9,10 @@ use osa_desk::remote::{Act, ask};
 use crate::{Out, Result};
 
 const USAGE: &str = "\
-it is used like this, where \"osa soundcard\" works the same:
+it is used like this, where \"osa soundcard\" and \"osa installer\" work the same:
   osa controller                        Open the window, or bring it to the front
-  osa controller show <page>            Open a page: patch, computers, setups, log, here
+  osa controller show <page>            Open a page: patch, names, computers, problems,
+                                        setups, log, here
   osa controller state                  Say what it shows
   osa controller screenshot <file.png>  Save a picture of it
   osa controller click <text>           Click on the button with this text

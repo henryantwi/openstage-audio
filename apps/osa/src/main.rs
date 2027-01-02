@@ -170,7 +170,10 @@ fn run(out: Out, arguments: &[String]) -> Result<()> {
         ["setup", "delete", name] => setup::delete(out, name),
         ["check"] => check::check(),
         ["logs", options @ ..] => logs::logs(out, options),
-        [name @ ("controller" | "soundcard"), words @ ..] => window::window(out, name, words),
+        [
+            name @ ("controller" | "soundcard" | "installer"),
+            words @ ..,
+        ] => window::window(out, name, words),
         ["autostart"] => {
             let lines = autostart::list()?;
             for (_, line) in &lines {

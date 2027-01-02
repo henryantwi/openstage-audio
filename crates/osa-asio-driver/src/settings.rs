@@ -1,11 +1,27 @@
 //! Files next to the settings file, and a way to open that.
 
 use std::io::ErrorKind;
+use std::path::Path;
 
 use osa_live::settings::{TEMPLATE, path};
 
+/// The program with the settings, which the installer puts next to this driver.
+const WINDOW: &str = "osa-soundcard.exe";
+
+/// Lets people change the settings, in a window of ours if there is one.
+pub fn open() -> std::io::Result<()> {
+    let window = crate::dll_path().map(|dll| Path::new(&dll).with_file_name(WINDOW));
+    match window {
+        Ok(window) if window.is_file() => {
+            std::process::Command::new(window).spawn()?;
+            Ok(())
+        }
+        _ => edit(),
+    }
+}
+
 /// Opens the settings file in Notepad, creating it if needed.
-pub fn edit() -> std::io::Result<()> {
+fn edit() -> std::io::Result<()> {
     let path = path().ok_or(ErrorKind::NotFound)?;
     if !path.exists() {
         if let Some(folder) = path.parent() {

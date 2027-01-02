@@ -30,8 +30,8 @@ pub use queue::{Piece, QueueReader, QueueWriter, queue};
 pub use send::{Job, SendStats, Source, Targets, Totals, send};
 pub use stop::{stop_path, stop_requested};
 pub use store::{
-    Computer, folder, load_code, load_connection, load_labels, save_code, save_connection,
-    save_labels, write as write_file,
+    Computer, folder, load_code, load_connection, load_labels, new_code, save_code,
+    save_connection, save_labels, write as write_file,
 };
 
 /// A peak level in dB below full scale, for people to read.

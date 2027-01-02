@@ -5,7 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use osa_control::{explain_sink, level_in_db, place, sink_name, stream_name};
-use osa_live::report::{readable_patch, status_word};
+use osa_live::report::{readable_patch, span, status_word};
 use osa_protocol::{Health, Outcome, SILENT, SinkStatus, StreamRef};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -521,7 +521,10 @@ pub(crate) fn warnings(view: &View, map: &Map, silent: &[String]) -> Vec<Warning
                 destination.delay_ms.unwrap_or(0),
             );
             let missing = destination.silent_ms_lately;
-            let mut text = format!("{about} missed {missing} ms of audio in the last minute");
+            let mut text = format!(
+                "{about} missed {} of audio in the last minute",
+                span(missing)
+            );
             let advice = if pause > delay {
                 text += &format!(", because the network stopped for up to {pause} ms");
                 if pause < 450 {

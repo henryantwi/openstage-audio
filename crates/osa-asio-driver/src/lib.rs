@@ -327,7 +327,7 @@ unsafe extern "system" fn dispose_buffers(this: *mut Driver) -> AsioError {
 
 /// The "control panel" is the settings file, opened in Notepad.
 unsafe extern "system" fn control_panel(_: *mut Driver) -> AsioError {
-    match settings::edit() {
+    match settings::open() {
         Ok(()) => ASE_OK,
         Err(_) => ASE_HW_MALFUNCTION,
     }
@@ -462,11 +462,21 @@ pub extern "system" fn DllCanUnloadNow() -> i32 {
     }
 }
 
+/// Tells Windows and all DAWs where the driver is. `root` is HKEY_LOCAL_MACHINE, except in
+/// tests.
+pub fn register(root: &RegKey, dll: &str) -> std::io::Result<()> {
+    registry::register(root, CLSID_TEXT, dll)
+}
+
+pub fn unregister(root: &RegKey) -> std::io::Result<()> {
+    registry::unregister(root, CLSID_TEXT)
+}
+
 /// Run by `regsvr32`. Needs administrator rights.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllRegisterServer() -> i32 {
     let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let result = dll_path().and_then(|path| registry::register(&machine, CLSID_TEXT, &path));
+    let result = dll_path().and_then(|path| register(&machine, &path));
     if result.is_ok() { S_OK } else { E_FAIL }
 }
 
@@ -474,7 +484,7 @@ pub extern "system" fn DllRegisterServer() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn DllUnregisterServer() -> i32 {
     let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if registry::unregister(&machine, CLSID_TEXT).is_ok() {
+    if unregister(&machine).is_ok() {
         S_OK
     } else {
         E_FAIL

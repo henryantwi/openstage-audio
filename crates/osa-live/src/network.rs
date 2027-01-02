@@ -476,6 +476,13 @@ impl Network {
         lock(&self.core.notes).insert(name.to_owned(), value.into());
     }
 
+    /// Makes the options of this program part of its report, so that it can be started
+    /// again in the same way.
+    pub fn note_options(&self) {
+        let options: Vec<String> = std::env::args().skip(1).collect();
+        self.note("options", options);
+    }
+
     pub fn device_id(&self) -> u64 {
         self.core.device_id
     }

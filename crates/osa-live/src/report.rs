@@ -95,6 +95,14 @@ pub fn running(program: &str) -> Option<Report> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// A time for people to read, such as `350 ms` or `17.6 seconds`.
+pub fn span(ms: u32) -> String {
+    match ms {
+        0..1000 => format!("{ms} ms"),
+        _ => format!("{:.1} seconds", f64::from(ms) / 1000.0),
+    }
+}
+
 /// The word for a status in files and JSON.
 pub fn status_word(status: SinkStatus) -> &'static str {
     match status {
@@ -199,7 +207,7 @@ impl Reporter {
     fn begin(&mut self, scene: &Scene) {
         let message = format!(
             "{} {} started on {}",
-            self.program,
+            journal::name_of(self.program),
             env!("CARGO_PKG_VERSION"),
             scene.name
         );
@@ -246,7 +254,10 @@ impl Reporter {
                 let message = if silent == 0 {
                     format!("All audio arrived in the last {seconds} seconds")
                 } else {
-                    format!("{silent} ms of audio were missing in the last {seconds} seconds")
+                    format!(
+                        "{} of audio was missing in the last {seconds} seconds",
+                        span(silent)
+                    )
                 };
                 journal::write(Severity::Info, "health", message, counters(old, now));
             }
@@ -320,7 +331,7 @@ impl Drop for Reporter {
             let _ = std::fs::remove_file(path);
         }
         if self.last.is_some() {
-            let message = format!("{} stopped", self.program);
+            let message = format!("{} stopped", journal::name_of(self.program));
             journal::write(Severity::Info, "stopped", message, Value::Null);
         }
     }
@@ -345,7 +356,7 @@ fn describe_gap(gap: &Gap, now: &Health) -> (String, Value) {
     data["seconds"] = gap.began.elapsed().as_secs().into();
     let silent = now.silent_ms.saturating_sub(gap.before.silent_ms);
     let (pause, delay) = (gap.longest_pause_ms, now.delay_ms);
-    let mut text = format!("{silent} ms of audio were missing. ");
+    let mut text = format!("{} of audio was missing. ", span(silent));
     // Writing to a string cannot fail.
     let _ = if pause > delay {
         data["cause"] = "network-pause".into();
@@ -362,9 +373,22 @@ fn describe_gap(gap: &Gap, now: &Health) -> (String, Value) {
             "Packets came later than the waiting time of {delay} ms allows. Raise it, or use a \
              cable"
         )
-    } else {
+    } else if now.missing > gap.before.missing {
         data["cause"] = "lost".into();
         write!(text, "The network lost packets")
+    } else if now.jumps > gap.before.jumps {
+        data["cause"] = "jump".into();
+        write!(
+            text,
+            "The sender or this computer stopped for a moment, and the audio had to start again"
+        )
+    } else {
+        data["cause"] = "busy".into();
+        write!(
+            text,
+            "Everything arrived, but this computer was too busy to play it in time. Close other \
+             programs"
+        )
     };
     (text, data)
 }
@@ -535,6 +559,10 @@ mod tests {
         assert!(text.contains("later than the waiting time"), "{text}");
         assert_eq!(data["silent_ms"], 90);
         let now = Health { late: 0, ..now };
+        assert_eq!(describe_gap(&gap(1), &now).1["cause"], "busy");
+        let now = Health { jumps: 1, ..now };
+        assert_eq!(describe_gap(&gap(1), &now).1["cause"], "jump");
+        let now = Health { missing: 1, ..now };
         assert_eq!(describe_gap(&gap(1), &now).1["cause"], "lost");
     }
 

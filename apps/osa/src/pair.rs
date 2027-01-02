@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use osa_control::SystemCode;
 use osa_desk::map::unique;
-use osa_live::{Desk, load_code, random_id, save_code};
+use osa_live::{Desk, load_code, new_code, save_code};
 
 use crate::{Result, ask, ask_yes_or_no};
 
@@ -64,11 +64,7 @@ pub fn pair(replace: bool) -> Result<()> {
         {
             return Ok(());
         }
-        let bytes: Vec<u8> = [random_id(), random_id()]
-            .iter()
-            .flat_map(|number| number.to_be_bytes())
-            .collect();
-        let code = SystemCode::from_bytes(std::array::from_fn(|index| bytes[index]));
+        let code = new_code();
         println!("\nThe new system code is:\n\n    {code}\n");
         println!("Now run \"osa pair\" on your other computers, and type it in there.");
         code

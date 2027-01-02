@@ -47,6 +47,20 @@ pub struct Entry {
     pub data: Value,
 }
 
+/// What people call a program.
+pub fn name_of(program: &str) -> &str {
+    match program {
+        "driver" => "Virtual Soundcard",
+        "osa-send" => "Sender",
+        "osa-listen" => "Mix player",
+        "controller" => "Controller",
+        "soundcard" => "Soundcard settings",
+        "setup" => "Installer",
+        "osa" => "Command line",
+        other => other,
+    }
+}
+
 pub fn folder() -> io::Result<PathBuf> {
     Ok(crate::folder()?.join("logs"))
 }
@@ -135,7 +149,10 @@ impl Follower {
             if day < begun {
                 continue;
             }
-            let mut at = self.last.filter(|last| last.0 == day).map_or(0, |last| last.1);
+            let mut at = self
+                .last
+                .filter(|last| last.0 == day)
+                .map_or(0, |last| last.1);
             let mut file = File::open(path(day)?)?;
             if file.metadata()?.len() > at {
                 file.seek(SeekFrom::Start(at))?;

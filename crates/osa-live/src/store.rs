@@ -122,6 +122,16 @@ pub(crate) fn code_path() -> io::Result<PathBuf> {
     Ok(folder()?.join("system-code.bin"))
 }
 
+/// Makes a code that nobody can guess.
+pub fn new_code() -> SystemCode {
+    let numbers = [crate::random_id(), crate::random_id()];
+    let bytes: Vec<u8> = numbers
+        .iter()
+        .flat_map(|number| number.to_be_bytes())
+        .collect();
+    SystemCode::from_bytes(std::array::from_fn(|index| bytes[index]))
+}
+
 /// Returns None if this computer was never given a code.
 pub fn load_code() -> io::Result<Option<SystemCode>> {
     let sealed = match fs::read(code_path()?) {

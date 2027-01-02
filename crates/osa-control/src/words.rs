@@ -76,7 +76,7 @@ pub fn explain_sink(status: SinkStatus, reason: Outcome, source: &str) -> String
         SinkStatus::Manual => "set by an address in the settings".into(),
         SinkStatus::Unreadable => {
             "the system code or the saved connection on that computer cannot be read. \
-             Run \"osa pair\" and \"osa connect\" there"
+             Enter the system code there again in OSA Controller, and connect it again"
                 .into()
         }
     }
@@ -109,11 +109,12 @@ impl NodeStatus {
             false if self.is_starting => "starting".into(),
             false if !special => {
                 "waiting for audio from any computer. To connect computers by name, \
-                 run \"osa pair\""
+                 give them a system code in OSA Controller, or with \"osa pair\""
                     .into()
             }
             _ if self.sink.status == SinkStatus::Idle => {
-                "not connected. To choose what to play, run \"osa connect\"".into()
+                "not connected. Choose what to play in OSA Controller, or with \"osa connect\""
+                    .into()
             }
             _ => explain_sink(self.sink.status, reason, &source),
         }
