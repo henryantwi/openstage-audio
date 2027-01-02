@@ -61,7 +61,12 @@ fn main() -> std::process::ExitCode {
             false => Task::Install,
         };
         return match work(task) {
-            Ok(_) => ExitCode::SUCCESS,
+            Ok(more) => {
+                if let Some(more) = more {
+                    eprintln!("{more}");
+                }
+                ExitCode::SUCCESS
+            }
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE

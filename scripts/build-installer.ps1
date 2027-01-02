@@ -44,9 +44,9 @@ $text = foreach ($package in $all.packages | Where-Object source | Sort-Object n
     if ($package.repository) { $package.repository }
     $folder = Split-Path $package.manifest_path
     Get-ChildItem $folder -File | Where-Object Name -Match '^(LICEN[CS]E|COPYING|NOTICE)' |
-        ForEach-Object { ''; Get-Content $_ -Raw }
+        ForEach-Object { ''; Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 }
 }
-Set-Content "$files/THIRD-PARTY.txt" $text
+Set-Content "$files/THIRD-PARTY.txt" $text -Encoding UTF8
 
 New-Item -ItemType Directory -Force $To | Out-Null
 $installer = Join-Path (Resolve-Path $To) 'OpenStage Audio Setup.exe'

@@ -274,7 +274,24 @@ seven, which the tests now try.
 **Some drivers hang.** So `osa-send` runs twice: one copy does the work, and the other starts it
 again if it hangs or crashes. That was tried with pretend hangs, not with a real driver.
 
-Not tried: real computers, where the firewall, the router and broadcast messages matter.
+### Two real laptops on Wi-Fi
+
+Later, two laptops did this through a home router, both on Wi-Fi: 8 channels of test tones into
+Reaper, and Reaper's mix back to the first laptop. They found each other at once, and connected
+again by themselves after a restart. The sound had gaps, though:
+
+| Waiting time of the mix | Time | Silence | Packets late | Missing | Repaired |
+|---|---|---|---|---|---|
+| 200 ms | 288 s | 2.7 s | 2,136 | 519 | 479 |
+| 500 ms, and the sender was restarted once | 403 s | 5.4 s | 0 | | |
+| 500 ms | 279 s | 3.8 s | 2,171 | 307 | |
+
+**The Wi-Fi of one laptop stops for up to 3 seconds.** Its answers to ping took over 200 ms 11
+times in about 2 minutes, over 500 ms 6 times, and 3 seconds at worst. The other laptop never
+needed more than 23 ms. No waiting time covers that, so a cable is the answer.
+
+**Reaper lets go of the device** when it is stopped and another window is in front, unless that is
+switched off in its settings. The sound then stops until Reaper is in front again.
 
 ## Development machine
 

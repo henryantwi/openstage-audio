@@ -11,8 +11,10 @@ Controller, and both can be used at the same time.
     osa status --json
     osa logs --problems --json
 
-The first one tells how everything is now, and the second what went wrong in the last hour on this
-computer.
+The first one watches for 3 seconds and tells how everything is, and the second what went wrong in
+the last hour on this computer. `osa status 60 --json` watches for a minute, which finds gaps in the
+sound that come and go. Its `system.warnings` has every problem, with a `kind` that does not change,
+what it is `about`, a `text`, and an `advice`.
 
 With `--json`, a command that changes something answers with `{"ok": true, "message": "…"}`, or with
 `"ok": false` and the reason. The exit code is 0 if it worked, and 1 if not.
@@ -55,6 +57,8 @@ Each line is one event, in JSON:
 | `not-saved` | Something could not be written to disk |
 | `window-failed`, `not-started` | A window or program did not open |
 | `installed`, `removed`, `setup-failed` | The installer |
+| `firewall-closed` | The installer could not open the Windows firewall |
+| `autostart` | The installer left something that still starts with Windows from its old folder |
 
 The `cause` of an `audio-gap` is `network-pause`, `late`, `lost`, `jump` if the sender or this
 computer stopped for a moment, or `busy` if no packets were lost, so that one of the two was too

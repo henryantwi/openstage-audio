@@ -79,10 +79,11 @@ To let the sender or the mix player start by themselves, turn on **Start with Wi
 
 Do this once, in the Controller on any of the computers. Open the page **Patch**.
 
-1. Choose the inputs of the Reaper laptop, and the console laptop as what they play. Every input
-   plays the channel with the same number.
-2. Choose the speakers of the streaming computer, and the mix of the Reaper laptop as what they
-   play.
+1. On the left, under **Who plays**, choose the inputs of the Reaper laptop, such as
+   `Studio/inputs`. Then open the list after **plays** at the top, and choose the console laptop,
+   such as `Stage/console`. Every input plays the channel with the same number.
+2. Choose the speakers of the streaming computer on the left, such as `Stream/speakers`. Then
+   choose the mix of the Reaper laptop after **plays**, such as `Studio/mix`.
 
 To patch single channels, click on the grid. Inputs are on the left, and channels on top. Ctrl+Z
 takes a change back.
@@ -134,7 +135,8 @@ Open the page **Problems** first. The page **Log** tells what happened earlier o
 ## Update or remove it
 
 To update, run the new installer on every computer. Your settings stay. You do not have to close
-anything first, but Reaper only uses the new version once you open it again.
+anything first, but do not do it during a service: the sender and the mix player stop for some
+seconds, and then go on with the new version. Reaper uses it once you open it again.
 
 To remove it, open **Settings > Apps > Installed apps** in Windows, find **OpenStage Audio**, and
 choose **Uninstall**. It asks whether to delete your settings too.

@@ -67,6 +67,8 @@ pub struct Outcome {
     /// started again.
     pub in_use: bool,
     pub driver_in_use: bool,
+    /// Windows did not let other computers in, which people can do later.
+    pub firewall_closed: bool,
 }
 
 /// What is installed now, if anything. Before there was an installer, there was only the
@@ -243,7 +245,11 @@ pub fn install(package: &Package, places: &Places) -> Result<Outcome> {
             swapped.push(Swapped { path, old });
         }
     }
-    let mut outcome = Outcome::default();
+    // Somebody else may manage the firewall. That is no reason to have nothing at all.
+    let mut outcome = Outcome {
+        firewall_closed: open_firewall(places).is_err(),
+        ..Outcome::default()
+    };
     for Swapped { path, old } in swapped {
         if old.is_some_and(|old| !discard(&old)) {
             outcome.in_use = true;
@@ -253,7 +259,7 @@ pub fn install(package: &Package, places: &Places) -> Result<Outcome> {
     Ok(outcome)
 }
 
-/// Registers the driver and the uninstaller, adds the start menu, and opens the firewall.
+/// Registers the driver and the uninstaller, and adds the start menu.
 fn tell_windows(places: &Places, version: &str, size: usize) -> Result<()> {
     let folder = &places.programs;
     let path = |name: &str| folder.join(name);
@@ -266,8 +272,6 @@ fn tell_windows(places: &Places, version: &str, size: usize) -> Result<()> {
         system::shortcut(&link, &path(program), about)
             .map_err(|err| format!("the start menu could not be changed: {err}"))?;
     }
-
-    open_firewall(places)?;
 
     let (key, _) = places.registry.create_subkey(UNINSTALL)?;
     let setup = path(SETUP);
@@ -338,7 +342,8 @@ pub fn uninstall(places: &Places) -> Result<Outcome> {
         remove_file(&link)?;
     }
     let _ = std::fs::remove_dir(&places.menu);
-    close_firewall(places)?;
+    // A rule that stays is no reason to keep everything else.
+    let _ = close_firewall(places);
 
     let mut outcome = Outcome::default();
     let files = list.files.iter().map(String::as_str);
@@ -403,8 +408,19 @@ mod tests {
         assert_eq!(installed(&programs), None);
 
         let package = Package::open(&first).unwrap().unwrap();
-        places.netsh = refuse;
+        // A start menu that cannot be made.
+        let file = folder.join("file");
+        std::fs::write(&file, "").unwrap();
+        let menu = std::mem::replace(&mut places.menu, file.clone());
         assert!(install(&package, &places).is_err());
+        assert!(!programs.exists());
+        places.menu.clone_from(&menu);
+        places.netsh = refuse;
+        assert!(install(&package, &places).unwrap().firewall_closed);
+        // Somebody does not even let it run.
+        places.netsh = |_| Err("not allowed".into());
+        assert!(install(&package, &places).unwrap().firewall_closed);
+        uninstall(&places).unwrap();
         assert!(!programs.exists());
         places.netsh = note;
         let outcome = install(&package, &places).unwrap();
@@ -423,13 +439,13 @@ mod tests {
 
         // If something fails, the old version stays as it was.
         let package = Package::open(&second).unwrap().unwrap();
-        places.netsh = refuse;
+        places.menu = file;
         assert!(install(&package, &places).is_err());
+        places.menu = menu;
         assert_eq!(installed(&programs).unwrap().version, "1.0.0");
         assert!(text("osa_asio.dll").starts_with("osa_asio.dll 1.0.0"));
 
         // A DAW has the driver open, in the way that Windows opens programs.
-        places.netsh = note;
         let daw = open_like_a_program(&programs.join(DRIVER));
         let outcome = install(&package, &places).unwrap();
         assert!(outcome.in_use && outcome.driver_in_use);

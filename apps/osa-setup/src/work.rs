@@ -11,8 +11,10 @@ use std::time::Duration;
 use osa_desk::programs::{self, LAUNCH, PLAYER, SENDER};
 use osa_desk::remote::{self, Act, WINDOWS};
 use osa_desk::{Result, autostart};
+use osa_live::Port;
 use osa_live::journal::{self, Severity};
 use osa_live::report::running;
+use osa_transport::{MIX_PORT, SEND_PORT};
 use serde_json::json;
 
 use crate::install::{self, Outcome, SETUP};
@@ -55,10 +57,8 @@ pub fn apply_and_tell(task: Task) -> std::process::ExitCode {
     }
     let result = apply(task).map_err(|err| err.to_string());
     let code = match &result {
-        Ok(outcome) if outcome.driver_in_use => IN_USE_BY_DAW,
-        Ok(outcome) if outcome.in_use => IN_USE,
-        Ok(_) => 0,
-        Err(_) => 1,
+        Ok(outcome) => code_of(outcome),
+        Err(_) => FAILED,
     };
     // Otherwise, the code says enough.
     if let (Err(problem), Ok(folder)) = (result, system::programs()) {
@@ -68,8 +68,24 @@ pub fn apply_and_tell(task: Task) -> std::process::ExitCode {
     code.into()
 }
 
-const IN_USE: u8 = 2;
-const IN_USE_BY_DAW: u8 = 3;
+/// Nothing that worked has this code, since those are even.
+const FAILED: u8 = 1;
+
+fn code_of(outcome: &Outcome) -> u8 {
+    u8::from(outcome.in_use) << 1
+        | u8::from(outcome.driver_in_use) << 2
+        | u8::from(outcome.firewall_closed) << 3
+}
+
+fn outcome_of(code: u32) -> Option<Outcome> {
+    let outcome = Outcome {
+        in_use: code & 2 != 0,
+        driver_in_use: code & 4 != 0,
+        firewall_closed: code & 8 != 0,
+    };
+    // Windows has codes of its own for programs that did not get to the end.
+    (u32::from(code_of(&outcome)) == code).then_some(outcome)
+}
 
 fn apply_elevated(task: Task) -> Result<Outcome> {
     if system::practice().is_some() || system::is_elevated() {
@@ -81,14 +97,11 @@ fn apply_elevated(task: Task) -> Result<Outcome> {
     };
     let code = system::run_elevated(&format!("--apply {word}"))?.ok_or(REFUSED)?;
     let path = system::programs()?.join(RESULT);
-    match u8::try_from(code) {
-        Ok(0) => Ok(Outcome::default()),
-        Ok(code @ (IN_USE | IN_USE_BY_DAW)) => Ok(Outcome {
-            in_use: true,
-            driver_in_use: code == IN_USE_BY_DAW,
-        }),
-        _ => {
-            let problem = std::fs::read_to_string(path).ok().filter(|_| code == 1);
+    match outcome_of(code) {
+        Some(outcome) => Ok(outcome),
+        None => {
+            let problem = std::fs::read_to_string(path).ok();
+            let problem = problem.filter(|_| code == u32::from(FAILED));
             Err(problem
                 .unwrap_or_else(|| format!("it stopped with the code {code:#x}"))
                 .into())
@@ -152,44 +165,98 @@ fn running_programs() -> Vec<Running> {
     // Not what was chosen in the Controller, since somebody may have started it in another
     // way. Test tones instead of a console would not be a nice surprise.
     let find = |program| {
-        let report = running(program)?;
-        let options = report.notes.get("options");
-        Some(Running {
-            program,
-            options: options.and_then(|options| serde_json::from_value(options.clone()).ok()),
-        })
+        let options = programs::options_of(&running(program)?);
+        Some(Running { program, options })
     };
     [SENDER, PLAYER].into_iter().filter_map(find).collect()
+}
+
+/// What people should know before they install.
+pub fn warning() -> Option<String> {
+    let names = running_programs();
+    let names: Vec<_> = names
+        .iter()
+        .map(|running| name_of(running.program))
+        .collect();
+    let what = names.join(" and ");
+    (!names.is_empty()).then(|| {
+        format!(
+            "This computer runs {what} now. That stops for some seconds, and then goes on \
+             with the new version. Wait if somebody is listening."
+        )
+    })
+}
+
+/// What people should know if this would change the files of somebody else.
+pub fn wrong_user((this, logged_in): &(String, String), removing: bool) -> String {
+    let end = if removing {
+        format!("It would only remove the settings of {this}.")
+    } else {
+        "Windows asks for permission by itself.".into()
+    };
+    format!(
+        "This was opened as {this}, but {logged_in} is logged in. Cancel, and open it without \
+         \"Run as administrator\". {end}"
+    )
+}
+
+fn name_of(program: &str) -> &'static str {
+    match program {
+        SENDER => "the sender",
+        _ => "the mix player",
+    }
+}
+
+/// Programs from before the first installer, which do not say that they are running.
+fn old_programs() -> Vec<&'static str> {
+    let is_old = |&(program, port): &(&str, u16)| {
+        running(program).is_none() && Port::open(([0, 0, 0, 0], port).into()).is_err()
+    };
+    let all = [(SENDER, SEND_PORT), (PLAYER, MIX_PORT)].into_iter();
+    all.filter(is_old)
+        .map(|(program, _)| name_of(program))
+        .collect()
 }
 
 fn install_here() -> Result<Option<String>> {
     let outcome = apply_elevated(Task::Install)?;
     close_windows();
     let folder = system::programs()?;
-    let mut by_hand = outcome
-        .driver_in_use
-        .then_some("your DAW")
-        .into_iter()
-        .collect::<Vec<_>>();
+    if system::practice().is_none()
+        && let Err(err) = autostart::move_to(&folder)
+    {
+        let text = format!("What starts with Windows still does so from its old place: {err}");
+        journal::write(Severity::Warning, "autostart", &text, json!({}));
+    }
+    let mut by_hand = old_programs();
     for Running { program, options } in running_programs() {
         let again = options.ok_or("nobody knows how").and_then(|options| {
             programs::stop(program).map_err(|_| "it goes on")?;
             launch(&folder.join("osa-controller.exe"), program, &options).map_err(|_| "no")
         });
         if again.is_err() {
-            by_hand.push(match program {
-                SENDER => "the sender",
-                _ => "the mix player",
-            });
+            by_hand.push(name_of(program));
         }
     }
-    if by_hand.is_empty() {
-        return Ok(None);
+    let mut left = Vec::new();
+    if !by_hand.is_empty() {
+        let what = by_hand.join(" and ");
+        left.push(format!(
+            "Close {what}. Then start it in the OSA Controller, on the page This computer, to \
+             use the new version."
+        ));
     }
-    let what = by_hand.join(" and ");
-    Ok(Some(format!(
-        "Close {what}, and open it again, to use the new version."
-    )))
+    if outcome.driver_in_use {
+        left.push("Close your DAW, and open it again, to use the new version.".into());
+    }
+    if outcome.firewall_closed {
+        let text = "The Windows firewall could not be opened, so other computers may not reach \
+                    this one. Allow the UDP ports 47800 to 47803 there, or ask whoever looks \
+                    after this computer.";
+        journal::write(Severity::Error, "firewall-closed", text, json!({}));
+        left.push(text.into());
+    }
+    Ok(Some(left.join("\n\n")).filter(|left| !left.is_empty()))
 }
 
 fn launch(controller: &Path, program: &str, options: &[String]) -> Result<()> {
@@ -272,6 +339,16 @@ pub fn is_installed_copy() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codes_say_how_it_went() {
+        for code in 0..16 {
+            let outcome = outcome_of(code);
+            assert_eq!(outcome.is_some(), code % 2 == 0, "{code}");
+            assert!(outcome.is_none_or(|outcome| u32::from(code_of(&outcome)) == code));
+        }
+        assert_eq!(outcome_of(0xC000_0005), None);
+    }
 
     #[test]
     fn only_our_own_files_are_deleted() {

@@ -13,16 +13,20 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
 };
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SESSION, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
+};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
 };
+use windows::Win32::System::WindowsProgramming::GetUserNameW;
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_ProgramFiles, IShellLinkW, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC,
     SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{GUID, Interface, PCWSTR, w};
+use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
 use winreg::RegKey;
 use winreg::enums::HKEY_LOCAL_MACHINE;
 
@@ -164,6 +168,28 @@ pub fn is_elevated() -> bool {
         let _ = CloseHandle(token);
         result.is_ok() && elevation.TokenIsElevated != 0
     }
+}
+
+/// Who runs this program and who is logged in, if those are not the same. Then the files of
+/// the wrong person would change.
+pub fn other_user() -> Option<(String, String)> {
+    let mut name = [0; 257];
+    let mut length = name.len() as u32;
+    let mut text = PWSTR::null();
+    let mut size = 0;
+    // SAFETY: the length belongs to the buffer. Windows gives a text that ends with a zero,
+    // which is freed afterwards.
+    let (this, logged_in) = unsafe {
+        GetUserNameW(Some(PWSTR(name.as_mut_ptr())), &mut length).ok()?;
+        let session = WTS_CURRENT_SESSION;
+        WTSQuerySessionInformationW(None, session, WTSUserName, &mut text, &mut size).ok()?;
+        let logged_in = text.to_string();
+        WTSFreeMemory(text.as_ptr().cast());
+        let length = (length as usize).saturating_sub(1).min(name.len());
+        (String::from_utf16_lossy(&name[..length]), logged_in.ok()?)
+    };
+    let same = logged_in.is_empty() || this.eq_ignore_ascii_case(&logged_in);
+    (!same).then_some((this, logged_in))
 }
 
 /// Runs this program again with the rights of an administrator, after Windows has asked

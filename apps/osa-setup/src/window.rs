@@ -3,7 +3,7 @@
 use std::sync::mpsc::{Receiver, channel};
 
 use egui::{Context, Frame, Margin, RichText, Ui, vec2};
-use osa_desktop::shell::Screen;
+use osa_desktop::shell::{Leaving, Screen};
 use osa_desktop::theme;
 use serde_json::{Value, json};
 
@@ -30,6 +30,10 @@ pub struct Setup {
     before: Option<String>,
     /// Whether this can install anything.
     has_files: std::result::Result<(), String>,
+    /// What people should know before they install.
+    warning: Option<String>,
+    /// Who opened this and who is logged in, if that is not the same.
+    other_user: Option<(String, String)>,
 }
 
 impl Setup {
@@ -43,6 +47,8 @@ impl Setup {
             removing,
             with_settings: false,
             before: before.map(|installed| installed.version),
+            warning: work::warning(),
+            other_user: system::other_user(),
             has_files: work::package().map(drop).map_err(|err| err.to_string()),
         })
     }
@@ -105,7 +111,24 @@ impl Setup {
         }
     }
 
+    /// The work may have ended, also while nobody sees this window.
+    fn take_result(&mut self) {
+        if let State::Busy(result) = &self.state
+            && let Ok(result) = result.try_recv()
+        {
+            self.state = match result {
+                Ok(more) => State::Done(more),
+                Err(problem) => State::Failed(problem),
+            };
+        }
+    }
+
     fn ready(&mut self, ui: &mut Ui) {
+        if let Some(users) = &self.other_user {
+            let problem = work::wrong_user(users, self.removing);
+            ui.add(egui::Label::new(RichText::new(problem).color(theme::WARN)).wrap());
+            ui.add_space(6.0);
+        }
         if self.removing {
             ui.label("This removes all its programs and the audio device from this computer.");
             ui.add_space(6.0);
@@ -133,6 +156,9 @@ impl Setup {
         );
         if self.before.is_some() {
             theme::hint(ui, "Your settings, names and setups stay as they are.");
+        }
+        if let Some(warning) = &self.warning {
+            ui.add(egui::Label::new(RichText::new(warning).color(theme::WARN)).wrap());
         }
     }
 
@@ -190,14 +216,6 @@ impl Setup {
 
 impl Screen for Setup {
     fn ui(&mut self, ui: &mut Ui) {
-        if let State::Busy(result) = &self.state
-            && let Ok(result) = result.try_recv()
-        {
-            self.state = match result {
-                Ok(more) => State::Done(more),
-                Err(problem) => State::Failed(problem),
-            };
-        }
         let margin = Margin::symmetric(28, 24);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BACKGROUND).inner_margin(margin))
@@ -259,5 +277,14 @@ impl Screen for Setup {
         })
     }
 
-    fn hide(&mut self, _: bool) {}
+    fn hide(&mut self, _: bool) {
+        self.take_result();
+    }
+
+    fn leave(&mut self) -> Leaving {
+        match self.state {
+            State::Busy(_) => Leaving::No,
+            _ => Leaving::Now,
+        }
+    }
 }
