@@ -2,6 +2,8 @@
 
 use egui::{RichText, ScrollArea, Stroke, Ui};
 
+use osa_desk::Destination;
+
 use super::{Shared, header, level_color};
 use crate::theme;
 
@@ -14,7 +16,16 @@ pub fn ui(ui: &mut Ui, shared: &mut Shared) {
     );
     let warnings = &shared.view.warnings;
     if warnings.is_empty() {
-        theme::nothing(ui, "Everything works", "Nothing needs your attention.");
+        let plays = |destination: &Destination| destination.is_playing();
+        let (title, text) = if shared.view.destinations.iter().any(plays) {
+            ("Everything works", "Nothing needs your attention.")
+        } else {
+            (
+                "No problems",
+                "Nothing plays yet though. The page Patch connects what plays.",
+            )
+        };
+        theme::nothing(ui, title, text);
         return;
     }
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {

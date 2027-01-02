@@ -34,13 +34,15 @@ impl<U> Toasts<U> {
             Ok(text) => (text, false),
             Err(text) => (text, true),
         };
-        let mut undo = undo;
-        let same = self.toasts.iter().position(|toast| toast.text == text);
-        // Each change can still be taken back, even if two of them read the same.
-        if let Some(index) = same
-            && (undo.is_none() || self.toasts[index].undo.is_none())
-        {
-            undo = undo.or(self.toasts.remove(index).undo);
+        let same = self.toasts.iter().rposition(|toast| toast.text == text);
+        if let Some(index) = same {
+            if self.toasts[index].undo.is_none() {
+                self.toasts.remove(index);
+            } else if undo.is_none() {
+                // It can still be taken back, and only in its turn.
+                self.toasts[index].until = None;
+                return;
+            }
         }
         if self.toasts.len() >= MOST {
             self.toasts.remove(0);
@@ -130,5 +132,31 @@ impl<U> Toasts<U> {
             self.toasts.remove(index);
         }
         wanted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_are_taken_back_in_their_turn() {
+        let mut toasts = Toasts::default();
+        let mut say = |text: &str, undo| {
+            toasts.say(Ok(text.into()), undo);
+            toasts.toasts.len()
+        };
+        say("patched", Some(1));
+        say("patched", Some(2));
+        assert_eq!(say("locked", None), 3);
+        // Taking something back says the same as doing it.
+        assert_eq!(say("patched", None), 3);
+        assert_eq!(say("locked", None), 3);
+        toasts.undos().for_each(|undo| *undo *= 10);
+        assert_eq!(toasts.take_undo(), Some(20));
+        toasts.say(Ok("patched".into()), None);
+        assert_eq!(toasts.take_undo(), Some(10));
+        assert_eq!(toasts.take_undo(), None);
+        assert_eq!(toasts.texts(), ["locked"]);
     }
 }
