@@ -8,7 +8,7 @@ mod patch;
 mod problems;
 mod setups;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,8 @@ use osa_desk::{Change, Destination, Id, Level, Source, View};
 use osa_protocol::SILENT;
 use serde_json::{Value, json};
 
-use crate::engine::{Engine, Local, LocalWatch, Outcome, Tasks};
-use crate::shell::Screen;
+use crate::engine::{Engine, Finished, Local, LocalWatch, Outcome, Tasks};
+use crate::shell::{Leaving, Screen};
 use crate::theme;
 use crate::toast::Toasts;
 
@@ -59,6 +59,13 @@ struct Pending {
     worked: bool,
 }
 
+/// What takes back a change.
+struct Undo {
+    change: Change,
+    /// The revision of the destination that this brings back.
+    before: u32,
+}
+
 /// Everything that the pages share.
 struct Shared {
     engine: Engine,
@@ -66,16 +73,22 @@ struct Shared {
     tasks: Tasks,
     view: Arc<View>,
     local: Arc<Local>,
-    toasts: Toasts<Change>,
+    toasts: Toasts<Undo>,
     pending: HashMap<Id, Pending>,
     /// What takes back each change that is on its way.
-    undo: HashMap<u64, Change>,
+    undo: HashMap<u64, Undo>,
+    /// What is being taken back now, with the revision that this brings back.
+    undoing: Option<(u64, u32)>,
+    /// What to take back after that.
+    undo_next: VecDeque<Undo>,
     /// Changes that need no message if they work.
     quiet: Vec<u64>,
 }
 
 pub struct Controller {
     page: Page,
+    /// The page that was painted last.
+    shown: Page,
     shared: Shared,
     patch: patch::PatchPage,
     names: names::NamesPage,
@@ -93,6 +106,9 @@ impl Shared {
     /// Changes what a destination plays, and shows that at once.
     fn connect(&mut self, to: &Destination, source: Option<Id>, patch: Vec<Option<u16>>) {
         let (before, before_patch) = self.connection(to);
+        if (before, &before_patch) == (source, &patch) {
+            return;
+        }
         let straight = |patch: &[Option<u16>]| {
             let mut channels = patch.iter().enumerate();
             channels.all(|(channel, &from)| from == Some(channel as u16))
@@ -117,10 +133,11 @@ impl Shared {
             } else {
                 Vec::new()
             },
+            expected_revision: None,
         };
         let (change, undo) = (change(source, &patch), change(before, &before_patch));
         let ticket = self.change(change);
-        self.undo.insert(ticket, undo);
+        self.can_undo(ticket, undo);
         let pending = Pending {
             ticket,
             source,
@@ -129,6 +146,42 @@ impl Shared {
             worked: false,
         };
         self.pending.insert(to.id, pending);
+    }
+
+    /// Offers to take a change back once it has worked.
+    fn can_undo(&mut self, ticket: u64, change: Change) {
+        self.undo.insert(ticket, Undo { change, before: 0 });
+    }
+
+    /// Takes something back, one after another.
+    fn take_back(&mut self, undo: Undo) {
+        if self.undoing.is_some() {
+            self.undo_next.push_back(undo);
+        } else {
+            let Undo { change, before } = undo;
+            self.undoing = Some((self.change(change), before));
+        }
+    }
+
+    /// Something was taken back. What was changed before that can be taken back next,
+    /// although the destination has counted one more change.
+    fn taken_back(&mut self, before: u32, finished: &Finished) {
+        let Change::Connect { destination, .. } = &finished.change else {
+            return;
+        };
+        let Some(now) = finished.revision else { return };
+        for undo in self.toasts.undos().chain(&mut self.undo_next) {
+            if let Change::Connect {
+                destination: same,
+                expected_revision,
+                ..
+            } = &mut undo.change
+                && same == destination
+                && *expected_revision == Some(before)
+            {
+                *expected_revision = Some(now);
+            }
+        }
     }
 
     /// What a destination plays, with changes that are still on their way.
@@ -154,7 +207,24 @@ impl Shared {
 
     fn take_results(&mut self) {
         for finished in self.engine.finished() {
-            let undo = self.undo.remove(&finished.ticket);
+            self.watch.look_again();
+            let mut undo = self.undo.remove(&finished.ticket);
+            // Taking it back must not take back what somebody else has done since.
+            if let Some(Undo { change, before }) = &mut undo
+                && let Change::Connect {
+                    expected_revision, ..
+                } = change
+                && let Some(now) = finished.revision
+            {
+                *expected_revision = Some(now);
+                *before = now.wrapping_sub(1);
+            }
+            if let Some((_, before)) = self.undoing.take_if(|(t, _)| *t == finished.ticket) {
+                self.taken_back(before, &finished);
+                if let Some(next) = self.undo_next.pop_front() {
+                    self.take_back(next);
+                }
+            }
             if let Change::Connect { destination, .. } = &finished.change
                 && let Some(pending) = self.pending.get_mut(destination)
                 && pending.ticket == finished.ticket
@@ -200,6 +270,7 @@ impl Controller {
         let watch = LocalWatch::start(ctx)?;
         Ok(Self {
             page: Page::Patch,
+            shown: Page::Patch,
             shared: Shared {
                 view: engine.view(),
                 local: watch.get(),
@@ -209,6 +280,8 @@ impl Controller {
                 toasts: Toasts::default(),
                 pending: HashMap::new(),
                 undo: HashMap::new(),
+                undoing: None,
+                undo_next: VecDeque::new(),
                 quiet: Vec::new(),
             },
             patch: patch::PatchPage::default(),
@@ -339,8 +412,14 @@ impl Controller {
                 locked: !computer.locked,
             };
             self.shared.change(change);
-            self.shared.watch.look_again();
         }
+    }
+
+    /// Somebody goes to another page, or closes the window.
+    fn leave_page(&mut self) {
+        self.names.leave(&mut self.shared);
+        self.patch.leave();
+        self.here.leave();
     }
 
     /// What to say if there is nothing to control yet. Returns whether that is so.
@@ -452,6 +531,10 @@ impl Screen for Controller {
                     .inner_margin(Margin::same(12)),
             )
             .show(ui, |ui| self.side(ui));
+        if self.page != self.shown {
+            self.leave_page();
+            self.shown = self.page;
+        }
         let margin = Margin::symmetric(24, 20);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BACKGROUND).inner_margin(margin))
@@ -477,8 +560,8 @@ impl Screen for Controller {
         if !typing && ui.input_mut(|input| input.consume_shortcut(&keys)) {
             undo = self.shared.toasts.take_undo();
         }
-        if let Some(change) = undo {
-            self.shared.change(change);
+        if let Some(undo) = undo {
+            self.shared.take_back(undo);
         }
     }
 
@@ -498,12 +581,25 @@ impl Screen for Controller {
             "page": page.map(|(_, name, _)| name),
             "patch": self.patch.state(),
             "messages": self.shared.toasts.texts(),
-            "changes_on_their_way": self.shared.undo.len(),
+            "changes_on_their_way": self.shared.engine.waiting(),
             "system": &*self.shared.view,
         })
     }
 
     fn hide(&mut self, hidden: bool) {
         self.shared.engine.hide(hidden);
+    }
+
+    fn leave(&mut self) -> Leaving {
+        /// A computer that does not answer takes the longest.
+        const PATIENCE: Duration = Duration::from_secs(10);
+        self.leave_page();
+        // Nothing else takes them while the window is minimized.
+        self.take_results();
+        if self.shared.engine.waiting() > 0 {
+            Leaving::Soon(PATIENCE)
+        } else {
+            Leaving::Now
+        }
     }
 }

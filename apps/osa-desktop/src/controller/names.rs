@@ -26,7 +26,29 @@ fn fit(name: &str) -> String {
     name[..end].trim_end().to_owned()
 }
 
+fn rename(shared: &mut Shared, source: &Source, channel: u16, text: &str) {
+    let name = fit(text);
+    if name != source.channel_name(channel).unwrap_or_default() {
+        shared.change(Change::Names {
+            source: source.id,
+            first: channel,
+            names: vec![name],
+        });
+    }
+}
+
 impl NamesPage {
+    /// Uses what was typed until now.
+    pub fn leave(&mut self, shared: &mut Shared) {
+        let view = Arc::clone(&shared.view);
+        let source = self.selected.and_then(|id| view.source(id));
+        for (channel, text) in std::mem::take(&mut self.typed) {
+            if let Some(source) = source {
+                rename(shared, source, channel, &text);
+            }
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, shared: &mut Shared) {
         let view = Arc::clone(&shared.view);
         let sources: Vec<_> = view.sources.iter().filter(|source| source.online).collect();
@@ -65,8 +87,8 @@ impl NamesPage {
                 let is_it = Some(source.id) == self.selected;
                 let button = egui::Button::selectable(is_it, source.name.as_str());
                 if ui.add(button).clicked() && !is_it {
+                    self.leave(shared);
                     self.selected = Some(source.id);
-                    self.typed.clear();
                 }
             }
         });
@@ -157,17 +179,9 @@ impl NamesPage {
             }
             if response.lost_focus()
                 && let Some(text) = self.typed.remove(&channel)
+                && !ui.input(|input| input.key_pressed(egui::Key::Escape))
             {
-                let name = fit(&text);
-                if ui.input(|input| input.key_pressed(egui::Key::Escape)) || name == now {
-                    return;
-                }
-                let change = Change::Names {
-                    source: source.id,
-                    first: channel,
-                    names: vec![name],
-                };
-                shared.change(change);
+                rename(shared, source, channel, &text);
             }
         });
     }

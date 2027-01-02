@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use egui::accesskit::{self, Action, Node, NodeId, Role, Toggled, TreeUpdate};
 use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, Ui, ViewportCommand, vec2};
@@ -20,6 +21,19 @@ pub trait Screen {
     fn state(&self) -> Value;
     /// Whether nobody can see it, so that it may be slower.
     fn hide(&mut self, hidden: bool);
+    /// Somebody wants to close it.
+    fn leave(&mut self) -> Leaving {
+        Leaving::Now
+    }
+}
+
+/// Whether a window can close.
+pub enum Leaving {
+    Now,
+    /// It is finishing something, which should take no longer than this.
+    Soon(Duration),
+    /// People should ask again once it has done its work.
+    No,
 }
 
 pub struct Options {
@@ -85,6 +99,8 @@ pub fn run<S: Screen + 'static>(
                     size,
                     maximized: false,
                 }),
+                leaving: None,
+                closers: Vec::new(),
             }))
         }),
     );
@@ -160,6 +176,10 @@ struct Window<S> {
     /// What to answer once those are done.
     after: Vec<(Sender<Answer>, Then)>,
     place: Option<Place>,
+    /// Since when somebody wants to close it.
+    leaving: Option<Instant>,
+    /// Who waits for that.
+    closers: Vec<Sender<Answer>>,
 }
 
 enum Then {
@@ -173,6 +193,12 @@ impl<S: Screen> Window<S> {
         let Visit { act, answer } = visit;
         let then = match act {
             Act::Show { page } => {
+                // Somebody wants it, so it stays, even if it was about to close.
+                self.leaving = None;
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                for closer in self.closers.drain(..) {
+                    let _ = closer.send(Answer::bad("Somebody has opened it again"));
+                }
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
                 let result = page.map_or(Ok(()), |page| self.screen.show(&page));
@@ -254,8 +280,13 @@ impl<S: Screen> Window<S> {
                 Then::Say(Answer::good("Changed its size"))
             }
             Act::Close => {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-                let _ = answer.send(Answer::good("Closed"));
+                if matches!(self.screen.leave(), Leaving::No) {
+                    let text = "It is working now. Close it once it is done";
+                    let _ = answer.send(Answer::bad(text));
+                } else {
+                    self.leaving.get_or_insert_with(Instant::now);
+                    self.closers.push(answer);
+                }
                 return;
             }
         };
@@ -387,11 +418,47 @@ fn describe(node: &Node) -> Option<Value> {
     Some(thing)
 }
 
+impl<S: Screen> Window<S> {
+    /// Closes the window once nothing is half done.
+    fn close_in_time(&mut self, ctx: &Context) {
+        let asked = ctx.input(|input| input.viewport().close_requested());
+        if !asked && self.leaving.is_none() {
+            return;
+        }
+        let since = *self.leaving.get_or_insert_with(Instant::now);
+        let wait = match self.screen.leave() {
+            Leaving::Now => false,
+            Leaving::Soon(patience) => since.elapsed() < patience,
+            Leaving::No => {
+                self.leaving = None;
+                true
+            }
+        };
+        if wait {
+            if asked {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+        } else {
+            if !asked {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            for closer in self.closers.drain(..) {
+                let _ = closer.send(Answer::good("Closed"));
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+}
+
 impl<S: Screen> eframe::App for Window<S> {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let visits: Vec<_> = self.visits.iter().flat_map(Receiver::try_iter).collect();
+        let stays = visits.iter().any(|v| matches!(v.act, Act::Show { .. }));
         for visit in visits {
             self.visit(ctx, visit);
+        }
+        if !stays {
+            self.close_in_time(ctx);
         }
         let (size, maximized, minimized) = ctx.input(|input| {
             let window = input.viewport();

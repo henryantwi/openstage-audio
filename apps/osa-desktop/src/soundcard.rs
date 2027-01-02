@@ -133,12 +133,17 @@ impl Soundcard {
                  but everything is heard later. It changes at once, also while you listen.",
             );
             let now = settings.delay_ms as u16;
-            let mut chosen = delay_slider(ui, &mut self.delay, now, LEAST_DELAY_MS, !locked);
+            let report = self.local.sound_card.as_ref();
+            let least = report.and_then(|report| report.destination.as_ref());
+            // A DAW with a large buffer needs more.
+            let least = least.map_or(0, |destination| destination.least_delay_ms);
+            let least = least.max(LEAST_DELAY_MS);
+            let mut chosen = delay_slider(ui, &mut self.delay, now, least, !locked);
             ui.horizontal_wrapped(|ui| {
                 for (value, name) in [(50, "Good cable"), (100, "Normal"), (300, "Wi-Fi")] {
                     let button =
                         egui::Button::selectable(now == value, format!("{name}: {value} ms"));
-                    if ui.add_enabled(!locked, button).clicked() && now != value {
+                    if ui.add_enabled(!locked && value >= least, button).clicked() && now != value {
                         chosen = Some(value);
                     }
                 }

@@ -43,6 +43,8 @@ pub struct HerePage {
     sending: Option<Sending>,
     /// The waiting time while somebody moves its slider.
     delay: Option<u16>,
+    /// A program of this locked computer that somebody wants to stop.
+    stopping: Option<&'static str>,
 }
 
 fn status(ui: &mut Ui, good: bool, text: &str) {
@@ -130,6 +132,11 @@ fn choose_device(
 }
 
 impl HerePage {
+    /// Forgets what is half done.
+    pub fn leave(&mut self) {
+        (self.delay, self.stopping) = (None, None);
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, shared: &mut Shared) {
         let local = Arc::clone(&shared.local);
         header(
@@ -159,6 +166,18 @@ impl HerePage {
                     self.use_code(shared, &code);
                 }
                 Some(false) => self.replacing = None,
+                None => {}
+            }
+        }
+        if let Some(program) = self.stopping {
+            let text = "This computer is locked, so that nobody interrupts it by accident. \
+                        Stop anyway? The audio stops at once.";
+            match ask(ui, text, "Stop") {
+                Some(true) => {
+                    self.stopping = None;
+                    stop(shared, program);
+                }
+                Some(false) => self.stopping = None,
                 None => {}
             }
         }
@@ -207,11 +226,8 @@ impl HerePage {
                 if let Some(device) = me.map(|me| me.device) {
                     let name = text.trim().to_owned();
                     shared.change(Change::Rename { device, name });
-                } else {
-                    let problem = "This computer needs a system code first".to_owned();
-                    shared.toasts.say(Err(problem), None);
+                    self.name = None;
                 }
-                self.name = None;
             }
         });
     }
@@ -328,10 +344,20 @@ impl HerePage {
                 theme::hint(ui, "The sender is not installed on this computer.");
                 return;
             }
+            let locked = is_locked(local);
             let saved = self
                 .sending
                 .get_or_insert_with(|| local.sending.clone().unwrap_or_default());
+            // None if it was started by an older version, which does not say how.
+            let options = match &local.sender {
+                Some(report) => programs::options_of(report),
+                None => Some(saved.options()),
+            };
             if let Some(report) = &local.sender {
+                // Somebody may have started it in another way than it was chosen here.
+                if let Some(now) = options.as_deref().and_then(Sending::of) {
+                    *saved = now;
+                }
                 let source = report.source.clone().unwrap_or_default();
                 let text = if source.running {
                     let heard = match source.listeners.as_slice() {
@@ -346,34 +372,38 @@ impl HerePage {
                 status(ui, source.running, &text);
             } else {
                 let mut sending = saved.clone();
-                ui.horizontal(|ui| {
-                    ui.label("Device");
-                    let now = sending.device.clone();
-                    let now = now.as_deref();
-                    let tones = "Test tones";
-                    if let Some(chosen) =
-                        choose_device(ui, shared, SENDER, &mut self.inputs, now, tones)
-                    {
-                        sending = Sending {
-                            system: chosen.as_ref().map(|device| device.system.clone()),
-                            device: chosen.map(|device| device.name),
-                            channels: None,
-                        };
-                    }
+                ui.add_enabled_ui(!locked, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Device");
+                        let now = sending.device.clone();
+                        let now = now.as_deref();
+                        let tones = "Test tones";
+                        if let Some(chosen) =
+                            choose_device(ui, shared, SENDER, &mut self.inputs, now, tones)
+                        {
+                            sending = Sending {
+                                system: chosen.as_ref().map(|device| device.system.clone()),
+                                device: chosen.map(|device| device.name),
+                                channels: None,
+                            };
+                        }
+                    })
                 });
-                ui.horizontal(|ui| {
-                    let mut all = sending.channels.is_none();
-                    let text = "All its channels";
-                    if theme::switch(ui, all, true, text).clicked() {
-                        all = !all;
-                        sending.channels =
-                            (!all).then(|| 8.min(most_channels(&self.inputs, &sending)));
-                    }
-                    if let Some(channels) = &mut sending.channels {
-                        ui.label("Only the first");
-                        let most = most_channels(&self.inputs, &Sending::clone(saved));
-                        ui.add(DragValue::new(channels).range(1..=most).speed(0.1));
-                    }
+                ui.add_enabled_ui(!locked, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut all = sending.channels.is_none();
+                        let text = "All its channels";
+                        if theme::switch(ui, all, !locked, text).clicked() {
+                            all = !all;
+                            sending.channels =
+                                (!all).then(|| 8.min(most_channels(&self.inputs, &sending)));
+                        }
+                        if let Some(channels) = &mut sending.channels {
+                            ui.label("Only the first");
+                            let most = most_channels(&self.inputs, &Sending::clone(saved));
+                            ui.add(DragValue::new(channels).range(1..=most).speed(0.1));
+                        }
+                    })
                 });
                 if *saved != sending {
                     *saved = sending;
@@ -387,10 +417,11 @@ impl HerePage {
                         .add_enabled(!busy, theme::button("Stop sending"))
                         .clicked()
                     {
-                        shared.tasks.run(STOP_SENDER, || {
-                            programs::stop(SENDER)?;
-                            Ok(Some("Nothing is sent from here any more".into()))
-                        });
+                        if locked {
+                            self.stopping = Some(SENDER);
+                        } else {
+                            stop(shared, SENDER);
+                        }
                     }
                     wait(ui, busy);
                 } else {
@@ -414,37 +445,36 @@ impl HerePage {
                     wait(ui, busy);
                 }
                 ui.add_space(8.0);
-                autostart(ui, shared, SENDER, local.sender_starts, move || {
-                    sending.save()?;
-                    Ok(sending.options())
+                let runs = local.sender.is_some();
+                autostart(ui, shared, SENDER, local.sender_starts, locked, move || {
+                    let options = options.ok_or(
+                        "an older version is running, which does not say what it sends. Stop it, \
+                         choose the device here, and start it again",
+                    )?;
+                    if !runs {
+                        sending.save()?;
+                    }
+                    Ok(options)
                 });
             });
         });
     }
 
-    fn player_card(&mut self, ui: &mut Ui, shared: &mut Shared, local: &Local) {
-        let text = "Turn this on at the computer that streams. It plays the mix that comes \
-                    back, in a small window that OBS can capture.";
-        card(ui, "Play a mix", text, |ui| {
-            if !local.has_player {
-                theme::hint(ui, "The mix player is not installed on this computer.");
-                return;
+    fn player_settings(
+        &mut self,
+        ui: &mut Ui,
+        shared: &mut Shared,
+        speakers: &Speakers,
+        locked: bool,
+    ) {
+        let save = |shared: &mut Shared, speakers: Speakers| {
+            if let Err(err) = speakers.save() {
+                let problem = format!("This was not saved: {err}");
+                shared.toasts.say(Err(problem), None);
             }
-            let speakers = local.speakers.clone();
-            let speakers = speakers.unwrap_or(Speakers {
-                delay_ms: 200,
-                device: None,
-            });
-            if let Some(destination) = local.player.as_ref().and_then(|p| p.destination.as_ref()) {
-                status(ui, destination.status == "playing", &destination.text);
-            }
-            let save = |shared: &mut Shared, speakers: Speakers| {
-                if let Err(err) = speakers.save() {
-                    let problem = format!("This was not saved: {err}");
-                    shared.toasts.say(Err(problem), None);
-                }
-                shared.watch.look_again();
-            };
+            shared.watch.look_again();
+        };
+        ui.add_enabled_ui(!locked, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Play on");
                 let now = speakers.device.as_deref();
@@ -461,24 +491,43 @@ impl HerePage {
                         },
                     );
                 }
-            });
-            let locked = local
-                .computer
-                .as_ref()
-                .is_some_and(|computer| computer.locked);
-            let least = Speakers::LEAST_DELAY_MS;
-            let chosen = ui.horizontal(|ui| {
-                ui.label("Waiting time");
-                delay_slider(ui, &mut self.delay, speakers.delay_ms, least, !locked)
-            });
-            if let Some(delay_ms) = chosen.inner {
-                save(
-                    shared,
-                    Speakers {
-                        delay_ms,
-                        ..speakers.clone()
-                    },
-                );
+            })
+        });
+        let least = Speakers::LEAST_DELAY_MS;
+        let chosen = ui.horizontal(|ui| {
+            ui.label("Waiting time");
+            delay_slider(ui, &mut self.delay, speakers.delay_ms, least, !locked)
+        });
+        if let Some(delay_ms) = chosen.inner {
+            save(
+                shared,
+                Speakers {
+                    delay_ms,
+                    ..speakers.clone()
+                },
+            );
+        }
+    }
+
+    fn player_card(&mut self, ui: &mut Ui, shared: &mut Shared, local: &Local) {
+        let text = "Turn this on at the computer that streams. It plays the mix that comes \
+                    back, in a small window that OBS can capture.";
+        card(ui, "Play a mix", text, |ui| {
+            if !local.has_player {
+                theme::hint(ui, "The mix player is not installed on this computer.");
+                return;
+            }
+            let locked = is_locked(local);
+            if let Some(destination) = local.player.as_ref().and_then(|p| p.destination.as_ref()) {
+                status(ui, destination.status == "playing", &destination.text);
+            }
+            if local.speakers.is_none() {
+                let text = "Its settings cannot be read now: speakers.txt in the folder of \
+                            OpenStage Audio. Delete that file if this stays so.";
+                ui.add(egui::Label::new(RichText::new(text).color(theme::WARN)).wrap());
+            }
+            if let Some(speakers) = &local.speakers {
+                self.player_settings(ui, shared, speakers, locked);
             }
             ui.horizontal(|ui| {
                 if local.player.is_some() {
@@ -487,16 +536,20 @@ impl HerePage {
                         .add_enabled(!busy, theme::button("Stop playing"))
                         .clicked()
                     {
-                        shared.tasks.run(STOP_PLAYER, || {
-                            programs::stop(PLAYER)?;
-                            Ok(Some("The mix is not played here any more".into()))
-                        });
+                        if locked {
+                            self.stopping = Some(PLAYER);
+                        } else {
+                            stop(shared, PLAYER);
+                        }
                     }
                     wait(ui, busy);
                 } else {
                     let busy = shared.tasks.is_busy(START_PLAYER);
                     if ui
-                        .add_enabled(!busy, theme::primary("Start playing"))
+                        .add_enabled(
+                            !busy && local.speakers.is_some(),
+                            theme::primary("Start playing"),
+                        )
                         .clicked()
                     {
                         shared.tasks.run(START_PLAYER, || {
@@ -507,10 +560,29 @@ impl HerePage {
                     wait(ui, busy);
                 }
                 ui.add_space(8.0);
-                autostart(ui, shared, PLAYER, local.player_starts, || Ok(Vec::new()));
+                let on = local.player_starts;
+                autostart(ui, shared, PLAYER, on, locked, || Ok(Vec::new()));
             });
         });
     }
+}
+
+fn is_locked(local: &Local) -> bool {
+    local
+        .computer
+        .as_ref()
+        .is_some_and(|computer| computer.locked)
+}
+
+fn stop(shared: &mut Shared, program: &'static str) {
+    let (task, text) = match program {
+        SENDER => (STOP_SENDER, "Nothing is sent from here any more"),
+        _ => (STOP_PLAYER, "The mix is not played here any more"),
+    };
+    shared.tasks.run(task, move || {
+        programs::stop(program)?;
+        Ok(Some(text.into()))
+    });
 }
 
 /// How many channels the chosen device has, as far as anybody knows.
@@ -544,7 +616,9 @@ pub fn delay_slider(
 ) -> Option<u16> {
     let mut value = moved.unwrap_or(now);
     ui.spacing_mut().slider_width = 200.0;
-    let slider = egui::Slider::new(&mut value, least..=500).suffix(" ms");
+    let slider = egui::Slider::new(&mut value, least..=500)
+        .suffix(" ms")
+        .update_while_editing(false);
     let response = ui.add_enabled(enabled, slider);
     let info = || egui::WidgetInfo::slider(enabled, value.into(), "Waiting time");
     response.widget_info(info);
@@ -554,6 +628,9 @@ pub fn delay_slider(
     );
     if response.changed() {
         *moved = Some(value);
+    }
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        *moved = None;
     }
     if response.dragged() || response.has_focus() {
         return None;
@@ -566,9 +643,10 @@ fn autostart(
     shared: &mut Shared,
     program: &'static str,
     on: bool,
+    locked: bool,
     options: impl FnOnce() -> osa_desk::Result<Vec<String>> + Send + 'static,
 ) {
-    let enabled = !shared.tasks.is_busy(AUTOSTART);
+    let enabled = !locked && !shared.tasks.is_busy(AUTOSTART);
     if !theme::switch(ui, on, enabled, "Start with Windows").clicked() {
         return;
     }

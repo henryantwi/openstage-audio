@@ -13,7 +13,7 @@ fn main() -> ExitCode {
     let options = Options {
         name: "soundcard",
         title: "OSA Virtual Soundcard",
-        size: [520.0, 700.0],
+        size: [520.0, 760.0],
         least: [460.0, 480.0],
         remembers: true,
     };

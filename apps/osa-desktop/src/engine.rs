@@ -51,6 +51,8 @@ pub struct Finished {
     pub ticket: u64,
     pub change: Change,
     pub result: std::result::Result<String, String>,
+    /// As in `osa_desk::Done`.
+    pub revision: Option<u32>,
 }
 
 /// Looks at the whole system, and changes it.
@@ -59,6 +61,8 @@ pub struct Engine {
     view: Arc<Board<View>>,
     finished: Receiver<Finished>,
     tickets: u64,
+    /// How many changes are not finished yet.
+    waiting: usize,
     hidden: bool,
 }
 
@@ -79,6 +83,7 @@ impl Engine {
             view,
             finished,
             tickets: 0,
+            waiting: 0,
             hidden: false,
         })
     }
@@ -90,12 +95,20 @@ impl Engine {
     /// Returns a number that the result will have too.
     pub fn change(&mut self, change: Change) -> u64 {
         self.tickets += 1;
+        self.waiting += 1;
         let _ = self.commands.send(Command::Change(self.tickets, change));
         self.tickets
     }
 
-    pub fn finished(&self) -> Vec<Finished> {
-        self.finished.try_iter().collect()
+    pub fn finished(&mut self) -> Vec<Finished> {
+        let finished: Vec<_> = self.finished.try_iter().collect();
+        self.waiting -= finished.len();
+        finished
+    }
+
+    /// How many changes are still on their way.
+    pub fn waiting(&self) -> usize {
+        self.waiting
     }
 
     pub fn forget(&self, device: u64) {
@@ -159,6 +172,7 @@ fn work(orders: &Receiver<Command>, done: &Sender<Finished>, board: &Board<View>
                 ticket: tickets.swap_remove(at).1,
                 change: result.change,
                 result: result.result,
+                revision: result.revision,
             });
         }
         std::thread::sleep(TICK);
@@ -185,6 +199,7 @@ pub struct Local {
     pub sender_starts: bool,
     pub player_starts: bool,
     pub settings: Option<std::result::Result<Settings, String>>,
+    /// None if they cannot be read, and then nothing may replace them.
     pub speakers: Option<Speakers>,
     pub sending: Option<Sending>,
     pub adapters: Vec<Adapter>,
@@ -258,7 +273,7 @@ fn look(adapters: Vec<Adapter>, firewall: Verdict) -> Local {
         sender_starts: programs::starts_with_windows(SENDER),
         player_starts: programs::starts_with_windows(PLAYER),
         settings: Some(Settings::load()),
-        speakers: Some(Speakers::load()),
+        speakers: Speakers::load().ok(),
         sending: Sending::load(),
         adapters,
         firewall,

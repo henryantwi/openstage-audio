@@ -6,6 +6,7 @@ use egui::{
     Color32, CursorIcon, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui,
     UiBuilder, pos2, vec2,
 };
+use osa_control::MAX_PATCH;
 use osa_desk::{Change, Destination, Id, Source, View};
 use osa_live::report::span;
 use serde_json::{Value, json};
@@ -17,8 +18,8 @@ use crate::theme;
 const CELL: f32 = 24.0;
 const ROW_HEADER: f32 = 200.0;
 const COLUMN_HEADER: f32 = 116.0;
-/// More than a mixing console has, to keep the grid usable.
-const MOST_CHANNELS: u16 = 256;
+/// As many as a patch can choose from.
+const MOST_CHANNELS: u16 = MAX_PATCH as u16;
 
 /// A field of the grid: the destination's channel, and the source's.
 type Cell = (u16, u16);
@@ -66,6 +67,11 @@ impl PatchPage {
         })
     }
 
+    /// Forgets what is half done.
+    pub fn leave(&mut self) {
+        (self.drag, self.delay) = (None, None);
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, shared: &mut Shared) {
         let view = Arc::clone(&shared.view);
         if view.destinations.is_empty() {
@@ -81,6 +87,7 @@ impl PatchPage {
         }
         let exists = |id: &Id| view.destination(*id).is_some();
         if !self.selected.as_ref().is_some_and(exists) {
+            self.drag = None;
             // Preferably the DAW, as that is where the patching happens.
             let inputs = view
                 .destinations
@@ -88,6 +95,7 @@ impl PatchPage {
                 .find(|d| d.id.number == 0 && d.online);
             self.selected = inputs.or(view.destinations.first()).map(|d| d.id);
         }
+        let mut clicked = None;
         egui::Panel::left("destinations")
             .exact_size(236.0)
             .resizable(false)
@@ -101,8 +109,7 @@ impl PatchPage {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     for destination in &view.destinations {
                         if self.destination_card(ui, shared, destination) {
-                            self.selected = Some(destination.id);
-                            self.drag = None;
+                            clicked = Some(destination.id);
                         }
                     }
                 });
@@ -117,6 +124,11 @@ impl PatchPage {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(margin))
             .show(ui, |ui| self.details(ui, shared, &view, destination));
+        // Only now, so that what was typed for the old one still gets there.
+        if let Some(id) = clicked.filter(|&id| Some(id) != self.selected) {
+            (self.selected, self.drag) = (Some(id), None);
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Returns whether it was clicked.
@@ -217,7 +229,7 @@ impl PatchPage {
             );
         }
         if source_id.is_none() {
-            self.grid = None;
+            (self.grid, self.drag) = (None, None);
             theme::nothing(
                 ui,
                 "Nothing is connected yet",
@@ -228,6 +240,9 @@ impl PatchPage {
         }
         ui.add_space(2.0);
         let can_patch = can_change && to.can_be_patched;
+        if !can_patch || self.as_list {
+            self.drag = None;
+        }
         ui.horizontal(|ui| {
             ui.add_enabled_ui(can_patch, |ui| {
                 let tip = "Input 1 plays channel 1, input 2 plays channel 2, and so on";
@@ -333,7 +348,11 @@ impl PatchPage {
             ui.label(RichText::new("Waiting time").color(theme::SOFT));
             let moved = self.delay.filter(|(id, _)| *id == to.id);
             let mut moved = moved.map(|(_, value)| value);
-            let chosen = delay_slider(ui, &mut moved, now, to.least_delay_ms, can_change);
+            // What is typed for one destination must never end up at another one.
+            let slider = ui.push_id(to.id, |ui| {
+                delay_slider(ui, &mut moved, now, to.least_delay_ms, can_change)
+            });
+            let chosen = slider.inner;
             self.delay = moved.map(|value| (to.id, value));
             if let Some(delay_ms) = chosen {
                 let change = |delay_ms| Change::Delay {
@@ -341,7 +360,7 @@ impl PatchPage {
                     delay_ms,
                 };
                 let ticket = shared.change(change(delay_ms));
-                shared.undo.insert(ticket, change(now));
+                shared.can_undo(ticket, change(now));
             }
             if !to.is_playing() {
                 return;
@@ -424,7 +443,8 @@ impl PatchPage {
         {
             match &mut self.drag {
                 Some(drag) => drag.to = to,
-                None if response.is_pointer_button_down_on() => {
+                // A quick click is over before anybody has seen it.
+                None if response.is_pointer_button_down_on() || response.clicked() => {
                     let origin = ui
                         .input(|input| input.pointer.press_origin())
                         .unwrap_or(pos);
@@ -442,6 +462,10 @@ impl PatchPage {
             return None;
         }
         let drag = self.drag.take()?;
+        // Unless it ended in another way, such as with a question in front of it.
+        if !ui.input(|input| input.pointer.primary_released()) {
+            return None;
+        }
         Some(apply(sheet.patch, drag, sheet.channels))
     }
 

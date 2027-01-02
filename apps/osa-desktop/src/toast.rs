@@ -34,7 +34,14 @@ impl<U> Toasts<U> {
             Ok(text) => (text, false),
             Err(text) => (text, true),
         };
-        self.toasts.retain(|toast| toast.text != text);
+        let mut undo = undo;
+        let same = self.toasts.iter().position(|toast| toast.text == text);
+        // Each change can still be taken back, even if two of them read the same.
+        if let Some(index) = same
+            && (undo.is_none() || self.toasts[index].undo.is_none())
+        {
+            undo = undo.or(self.toasts.remove(index).undo);
+        }
         if self.toasts.len() >= MOST {
             self.toasts.remove(0);
         }
@@ -48,12 +55,14 @@ impl<U> Toasts<U> {
 
     /// The last thing that can be undone.
     pub fn take_undo(&mut self) -> Option<U> {
-        let undo = |toast: &mut Toast<U>| toast.undo.take();
-        let found = self.toasts.iter_mut().rev().find_map(undo);
-        if found.is_some() {
-            self.toasts.pop();
-        }
-        found
+        let index = self.toasts.iter().rposition(|toast| toast.undo.is_some())?;
+        self.toasts.remove(index).undo
+    }
+
+    /// Everything that can still be undone.
+    pub fn undos(&mut self) -> impl Iterator<Item = &mut U> {
+        let undos = self.toasts.iter_mut();
+        undos.filter_map(|toast| toast.undo.as_mut())
     }
 
     pub fn texts(&self) -> Vec<&str> {
