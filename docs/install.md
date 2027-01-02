@@ -59,8 +59,9 @@ With the WING, do this first:
 3. In the Controller, press **Look again**, and choose the WING with **ASIO** behind its name.
 
 **Streaming computer.** On the page **This computer**, under **Play a mix**, press **Start
-playing**. In OBS, add a source of the type **Application Audio Capture**, and choose `osa-listen`.
-Do not capture the desktop audio as well, or the mix is heard twice.
+playing**. A small window opens, whose icon is red. In OBS, add a source of the type
+**Application Audio Capture**, and choose `osa-listen`. Do not capture the desktop audio as well, or
+the mix is heard twice.
 
 **Reaper laptop.** Install [Reaper](https://www.reaper.fm), 64-bit, if it is not there yet.
 
