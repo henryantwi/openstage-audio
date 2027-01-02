@@ -298,7 +298,7 @@ switched off in its settings. The sound then stops until Reaper is in front agai
 Everything here ran on one laptop. Three pretend computers ran in it at the same time, each
 with its own folder: a console with named channels, a DAW, and a computer that plays the mix.
 The installer first ran in a practice folder, without changing Windows. Then it updated the laptop
-itself, which kept its name, code and connections. Neither has been used on two real computers yet.
+itself, which kept its name, code and connections.
 
 The windows were operated from scripts, which clicked, typed and took pictures of every page.
 
@@ -320,6 +320,30 @@ looked fine. Now it stays there and is a problem, unless somebody closed its pro
 
 **An update must not change how the sender runs.** The installer stops running programs and
 starts them again. So the sender now reports its options, and the installer uses the same ones.
+
+### Two laptops, two kinds of Wi-Fi
+
+Then both laptops had the new version. One sent test tones to Reaper on the other, and played
+Reaper's mix. The Controller started everything.
+
+| Network | Channels | Reaper's inputs | Silence there | Silence in the mix |
+|---|---|---|---|---|
+| Home router, 130 Mbit/s link | 8 | 246 s | 100 s, and nothing repaired | about half the time |
+| Hotspot of a phone, 5 GHz, 433 Mbit/s link | 8 | 371 s | 1.5 s, in one pause | 2 s, in the same pause |
+| The same | 48 | about 6 minutes | 0.3 s, and about 2,100 packets repaired | 0.1 s |
+
+Inputs 1, 2 and 48 were recorded in Reaper during the last one.
+
+**The home router was full, not broken.** Without OSA, it answered a ping in about 1 ms. With only the
+mix, that took about 430 ms, and with everything about 870 ms. Lost packets then came back too late to
+play. The mix sends 1,000 small packets a second, which is hard on slow Wi-Fi. Fewer and larger ones
+should help.
+
+**The message about that is wrong.** The status file said that the sender may be out of date, when the
+network was too slow. It also called the sender `?/console`, without its name.
+
+**The phone kept up with 48 channels**, about 60 Mbit/s, for six minutes. That is good for practice. It
+still paused, so a show needs cables.
 
 ## Development machine
 
