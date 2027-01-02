@@ -2,9 +2,15 @@
 
 use std::time::{Duration, Instant};
 
+use std::net::SocketAddrV4;
+
 use osa_control::{Found, explain_sink, place, sink_name, stream_name};
 use osa_live::Desk;
-use osa_protocol::{Outcome, Record, SinkRecord, SinkStatus, StreamRef};
+use osa_protocol::{
+    Health, Level, LevelsOf, Outcome, Patch, Program, Record, SinkRecord, SinkStatus, StreamRef,
+};
+
+use crate::Id;
 
 /// Everyone who is there has had several chances to say so by then.
 const LEAST: Duration = Duration::from_millis(2200);
@@ -15,10 +21,17 @@ const MOST: Duration = Duration::from_secs(5);
 pub struct Source {
     pub name: String,
     pub stream: StreamRef,
+    pub port: u16,
     /// What its computer is called.
     pub computer: String,
     pub channels: u16,
     pub running: bool,
+    /// What its channels are called.
+    pub labels: Vec<String>,
+    pub levels: Vec<Level>,
+    pub listeners: Vec<Id>,
+    /// Whether its program is new enough to let its channels have names.
+    pub modern: bool,
 }
 
 /// Something that can play.
@@ -28,13 +41,29 @@ pub struct Sink {
     pub device_id: u64,
     pub port: u16,
     pub record: SinkRecord,
+    /// None if its program is too old for patching.
+    pub patch: Option<Patch>,
+    pub health: Option<Health>,
+    pub levels: Vec<Level>,
     /// The program that plays is closed. It is on this computer though, so what it
     /// will play can be changed.
     pub closed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Computer {
+    pub device_id: u64,
+    pub name: String,
+    pub locked: bool,
+    pub version: Option<[u16; 3]>,
+    pub address: Option<SocketAddrV4>,
+    /// The ports of its programs.
+    pub ports: Vec<u16>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Map {
+    pub computers: Vec<Computer>,
     pub sources: Vec<Source>,
     pub sinks: Vec<Sink>,
 }
@@ -75,12 +104,40 @@ impl Map {
             if found.iter().any(twin) {
                 computer = format!("{computer}#{:04x}", program.device_id >> 48);
             }
+            map.add_computer(program, &computer);
             for record in &program.records {
                 map.add(program, &computer, record);
             }
         }
         map.sort();
         map
+    }
+
+    fn add_computer(&mut self, program: &Found, name: &str) {
+        let version = version(program);
+        let locked = program.records.iter().any(|record| match record {
+            Record::Program(program) => program.locked,
+            Record::Sink(sink) => sink.locked,
+            _ => false,
+        });
+        let mut known = self.computers.iter_mut();
+        let known = known.find(|c| c.device_id == program.device_id);
+        if let Some(computer) = known {
+            computer.locked |= locked;
+            computer.address = computer.address.or(program.address);
+            computer.ports.push(program.port);
+            // The oldest, as that is the one to look after.
+            computer.version = computer.version.zip(version).map(|(a, b)| a.min(b));
+        } else {
+            self.computers.push(Computer {
+                device_id: program.device_id,
+                name: name.to_owned(),
+                locked,
+                version,
+                address: program.address,
+                ports: vec![program.port],
+            });
+        }
     }
 
     fn add(&mut self, program: &Found, computer: &str, record: &Record) {
@@ -96,22 +153,39 @@ impl Map {
                     device_id: program.device_id,
                     stream_id,
                 },
+                port: program.port,
                 computer: computer.to_owned(),
                 channels,
                 running,
+                labels: program.labels.clone(),
+                levels: levels(program, LevelsOf::Stream(stream_id)),
+                listeners: listeners(program, stream_id),
+                modern: version(program).is_some(),
             }),
             Record::Sink(sink) => self.sinks.push(Sink {
                 name: place(computer, &sink_name(sink.sink_id)),
                 device_id: program.device_id,
                 port: program.port,
                 record: sink.clone(),
+                patch: program.records.iter().find_map(|record| match record {
+                    Record::Patch { sink_id, patch } if *sink_id == sink.sink_id => {
+                        Some(patch.clone())
+                    }
+                    _ => None,
+                }),
+                health: program.records.iter().find_map(|record| match record {
+                    Record::Health(health) if health.sink_id == sink.sink_id => Some(*health),
+                    _ => None,
+                }),
+                levels: levels(program, LevelsOf::Sink(sink.sink_id)),
                 closed: false,
             }),
-            Record::Name(_) | Record::Listener { .. } => {}
+            _ => {}
         }
     }
 
     pub fn sort(&mut self) {
+        self.computers.sort_by(|a, b| a.name.cmp(&b.name));
         self.sources.sort_by(|a, b| a.name.cmp(&b.name));
         self.sinks.sort_by(|a, b| a.name.cmp(&b.name));
     }
@@ -146,6 +220,38 @@ impl Map {
         }
         text
     }
+}
+
+/// Older programs do not say.
+fn version(program: &Found) -> Option<[u16; 3]> {
+    program.records.iter().find_map(|record| match record {
+        Record::Program(Program { version, .. }) => Some(*version),
+        _ => None,
+    })
+}
+
+fn levels(program: &Found, wanted: LevelsOf) -> Vec<Level> {
+    let levels = program.records.iter().find_map(|record| match record {
+        Record::Levels { of, levels } if *of == wanted => Some(levels.clone()),
+        _ => None,
+    });
+    levels.unwrap_or_default()
+}
+
+fn listeners(program: &Found, stream: u16) -> Vec<Id> {
+    let records = program.records.iter();
+    let listener = records.filter_map(|record| match record {
+        &Record::Listener {
+            stream_id,
+            sink_id,
+            device_id,
+        } if stream_id == stream => Some(Id {
+            device: device_id,
+            number: sink_id,
+        }),
+        _ => None,
+    });
+    listener.collect()
 }
 
 impl Source {
@@ -191,19 +297,26 @@ pub fn choose(names: &[&str], typed: &str) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
+    use osa_protocol::Announcement;
+
     use super::*;
 
     fn program(device_id: u64, name: &str, records: Vec<Record>) -> Found {
-        Found {
+        let announcement = Announcement {
             device_id,
-            port: 1,
+            key_tag: 1,
             run_id: 1,
-            name: name.into(),
+            address: "10.0.0.1:1".parse().unwrap(),
+            asking: false,
+            leaving: false,
             sources: 0,
             sinks: 0,
-            records,
-            address: None,
-        }
+            revision: 0,
+            name: name.into(),
+        };
+        let mut found = Found::new(&announcement);
+        found.records = records;
+        found
     }
 
     fn console() -> Record {

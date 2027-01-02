@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use crate::announce::{Mac, Signed, read_name, split_mac, start};
 use crate::media::{ParseError, check_start, u16_at, u32_at, u64_at};
-use crate::{MAX_PACKET_LEN, name_is_valid};
+use crate::{MAX_PACKET_LEN, label_is_valid, name_is_valid};
 
 const TYPE_CONTROL: u8 = 4;
 const HEADER_LEN: usize = 64;
@@ -152,6 +152,87 @@ pub enum Record {
         sink_id: u16,
         device_id: u64,
     },
+    /// Which channel each channel of a destination plays. Only programs that can be
+    /// patched send this.
+    Patch {
+        sink_id: u16,
+        patch: Patch,
+    },
+    /// The peak level of each channel within the last second.
+    Levels {
+        of: LevelsOf,
+        levels: Vec<Level>,
+    },
+    Health(Health),
+    Program(Program),
+}
+
+/// For each channel of a destination, the channel of the source that it plays, where the
+/// first one is 0, or `SILENT`. Channels beyond its end are silent. If it is empty, each
+/// channel plays the one with the same number.
+pub type Patch = Vec<u16>;
+
+/// A channel that plays nothing.
+pub const SILENT: u16 = u16::MAX;
+
+/// Half decibels below full scale. `NO_LEVEL` is complete silence.
+pub type Level = u8;
+
+pub const NO_LEVEL: Level = u8::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelsOf {
+    Stream(u16),
+    Sink(u16),
+}
+
+/// How well audio arrives at a destination. The counters start again at 0 whenever its
+/// audio device does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Health {
+    pub sink_id: u16,
+    /// How long it holds audio before playing it.
+    pub delay_ms: u16,
+    /// Whether the delay can be changed from here.
+    pub adjustable: bool,
+    /// The longest time without a packet in the last 10 seconds.
+    pub longest_pause_ms: u16,
+    pub received: u32,
+    pub missing: u32,
+    pub late: u32,
+    pub recovered: u32,
+    /// Missing audio that was played as silence.
+    pub silent_ms: u32,
+    pub jumps: u32,
+    pub played_seconds: u32,
+}
+
+/// The program that answers, and the settings that all programs of a computer share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Program {
+    pub version: [u16; 3],
+    pub locked: bool,
+    /// Changes whenever the names of its channels do.
+    pub labels_revision: u32,
+}
+
+/// Something to change besides connections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Setting {
+    /// What people call the computer.
+    Name(String),
+    /// Whether anything about it may be changed, besides this.
+    Locked(bool),
+    Delay {
+        sink_id: u16,
+        delay_ms: u16,
+    },
+    /// What people call the channels of a stream, from channel `first` on.
+    Labels {
+        stream_id: u16,
+        first: u16,
+        labels: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,8 +258,7 @@ pub struct Connect {
     /// None disconnects.
     pub source: Option<StreamRef>,
     pub name: String,
-    /// Whether single channels are to be patched, which is not possible yet.
-    pub patched: bool,
+    pub patch: Patch,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,10 +285,63 @@ pub enum Message {
         records: Vec<Record>,
     },
     Connect(Connect),
+    /// Asks what the channels of a stream are called, from channel `first` on.
+    GetLabels {
+        stream_id: u16,
+        first: u16,
+    },
+    /// As many names as fit, or none after the last one.
+    Labels {
+        /// The counter of the packet this answers.
+        request: u32,
+        stream_id: u16,
+        revision: u32,
+        first: u16,
+        labels: Vec<String>,
+    },
+    Set(Setting),
 }
 
 const SOURCE_RUNNING: u16 = 1;
 const SINK_LOCKED: u16 = 1;
+const HEALTH_ADJUSTABLE: u16 = 1;
+const PROGRAM_LOCKED: u16 = 1;
+
+/// Each name follows its length in one byte.
+fn write_labels(labels: &[String], out: &mut Vec<u8>) {
+    out.extend((labels.len() as u16).to_be_bytes());
+    for label in labels {
+        out.push(label.len() as u8);
+        out.extend(label.as_bytes());
+    }
+}
+
+fn read_labels(body: &[u8]) -> Result<Vec<String>, ParseError> {
+    let (count, mut rest) = (u16_at(body, 0), &body[2..]);
+    let mut labels = Vec::new();
+    for _ in 0..count {
+        let (&length, after) = rest.split_first().ok_or(ParseError::Body)?;
+        let label = after.get(..length.into()).ok_or(ParseError::Body)?;
+        labels.push(read_name(label)?);
+        rest = &after[length.into()..];
+    }
+    if labels.iter().all(|label| label_is_valid(label)) {
+        Ok(labels)
+    } else {
+        Err(ParseError::Name)
+    }
+}
+
+fn write_patch(patch: &[u16], out: &mut Vec<u8>) {
+    out.extend(patch.iter().flat_map(|channel| channel.to_be_bytes()));
+}
+
+fn read_patch(body: &[u8]) -> Patch {
+    let channels = body.as_chunks().0.iter();
+    channels
+        .map(|&channel| u16::from_be_bytes(channel))
+        .collect()
+}
 
 fn device(source: Option<StreamRef>) -> (u64, u16) {
     source.map_or((0, 0), |source| (source.device_id, source.stream_id))
@@ -271,6 +404,56 @@ impl Record {
                 out.extend(sink_id.to_be_bytes());
                 out.extend(device_id.to_be_bytes());
             }
+            Self::Patch { sink_id, patch } => {
+                put(5);
+                out.extend(sink_id.to_be_bytes());
+                write_patch(patch, out);
+            }
+            Self::Levels { of, levels } => {
+                put(6);
+                let (kind, id): (u16, _) = match *of {
+                    LevelsOf::Stream(id) => (0, id),
+                    LevelsOf::Sink(id) => (1, id),
+                };
+                out.extend(kind.to_be_bytes());
+                out.extend(id.to_be_bytes());
+                out.extend(levels);
+            }
+            Self::Health(health) => {
+                put(7);
+                let flags = if health.adjustable {
+                    HEALTH_ADJUSTABLE
+                } else {
+                    0
+                };
+                for value in [
+                    health.sink_id,
+                    health.delay_ms,
+                    flags,
+                    health.longest_pause_ms,
+                ] {
+                    out.extend(value.to_be_bytes());
+                }
+                for value in [
+                    health.received,
+                    health.missing,
+                    health.late,
+                    health.recovered,
+                    health.silent_ms,
+                    health.jumps,
+                    health.played_seconds,
+                ] {
+                    out.extend(value.to_be_bytes());
+                }
+            }
+            Self::Program(program) => {
+                put(8);
+                for part in program.version {
+                    out.extend(part.to_be_bytes());
+                }
+                out.extend(if program.locked { PROGRAM_LOCKED } else { 0 }.to_be_bytes());
+                out.extend(program.labels_revision.to_be_bytes());
+            }
         }
         let length = (out.len() - start - 4) as u16;
         out[start + 2..start + 4].copy_from_slice(&length.to_be_bytes());
@@ -283,6 +466,10 @@ impl Record {
             2 => 12,
             3 => 24,
             4 => 12,
+            5 => 2,
+            6 => 4,
+            7 => 36,
+            8 => 12,
             _ => return Ok(None),
         };
         if body.len() < least {
@@ -307,11 +494,41 @@ impl Record {
                 wanted: stream_ref(u64_at(body, 16), u16_at(body, 14)),
                 wanted_name: read_name(&body[24..])?,
             }),
-            _ => Self::Listener {
+            4 => Self::Listener {
                 stream_id: u16_at(body, 0),
                 sink_id: u16_at(body, 2),
                 device_id: u64_at(body, 4),
             },
+            5 => Self::Patch {
+                sink_id: u16_at(body, 0),
+                patch: read_patch(&body[2..]),
+            },
+            6 => Self::Levels {
+                of: match u16_at(body, 0) {
+                    0 => LevelsOf::Stream(u16_at(body, 2)),
+                    1 => LevelsOf::Sink(u16_at(body, 2)),
+                    _ => return Ok(None),
+                },
+                levels: body[4..].to_vec(),
+            },
+            7 => Self::Health(Health {
+                sink_id: u16_at(body, 0),
+                delay_ms: u16_at(body, 2),
+                adjustable: u16_at(body, 4) & HEALTH_ADJUSTABLE != 0,
+                longest_pause_ms: u16_at(body, 6),
+                received: u32_at(body, 8),
+                missing: u32_at(body, 12),
+                late: u32_at(body, 16),
+                recovered: u32_at(body, 20),
+                silent_ms: u32_at(body, 24),
+                jumps: u32_at(body, 28),
+                played_seconds: u32_at(body, 32),
+            }),
+            _ => Self::Program(Program {
+                version: [0, 2, 4].map(|at| u16_at(body, at)),
+                locked: u16_at(body, 6) & PROGRAM_LOCKED != 0,
+                labels_revision: u32_at(body, 8),
+            }),
         }))
     }
 }
@@ -327,6 +544,9 @@ impl Message {
             Self::GetState => 6,
             Self::State { .. } => 7,
             Self::Connect(_) => 8,
+            Self::GetLabels { .. } => 9,
+            Self::Labels { .. } => 10,
+            Self::Set(_) => 11,
         }
     }
 
@@ -336,8 +556,12 @@ impl Message {
             Self::State { records, .. } => records.iter().all(|record| match record {
                 Record::Name(name) | Record::Source { name, .. } => name_is_valid(name),
                 Record::Sink(sink) => name_is_valid(&sink.wanted_name),
-                Record::Listener { .. } => true,
+                _ => true,
             }),
+            Self::Labels { labels, .. } | Self::Set(Setting::Labels { labels, .. }) => {
+                labels.iter().all(|label| label_is_valid(label))
+            }
+            Self::Set(Setting::Name(name)) => name_is_valid(name),
             _ => true,
         }
     }
@@ -414,8 +638,44 @@ impl Message {
                 out.extend(connect.expected_revision.to_be_bytes());
                 out.extend(device.to_be_bytes());
                 out.extend(stream.to_be_bytes());
-                out.extend(u16::from(connect.patched).to_be_bytes());
+                out.extend((connect.patch.len() as u16).to_be_bytes());
                 out.extend(connect.name.as_bytes());
+                write_patch(&connect.patch, out);
+            }
+            Self::GetLabels { stream_id, first } => {
+                out.extend(stream_id.to_be_bytes());
+                out.extend(first.to_be_bytes());
+            }
+            Self::Labels {
+                request,
+                stream_id,
+                revision,
+                first,
+                labels,
+            } => {
+                out.extend(request.to_be_bytes());
+                out.extend(revision.to_be_bytes());
+                out.extend(stream_id.to_be_bytes());
+                out.extend(first.to_be_bytes());
+                write_labels(labels, out);
+            }
+            Self::Set(setting) => {
+                let (kind, id, value): (u16, u16, u16) = match setting {
+                    Setting::Name(_) => (1, 0, 0),
+                    Setting::Locked(locked) => (2, 0, u16::from(*locked)),
+                    Setting::Delay { sink_id, delay_ms } => (3, *sink_id, *delay_ms),
+                    Setting::Labels {
+                        stream_id, first, ..
+                    } => (4, *stream_id, *first),
+                };
+                for value in [kind, id, value] {
+                    out.extend(value.to_be_bytes());
+                }
+                match setting {
+                    Setting::Name(name) => out.extend(name.as_bytes()),
+                    Setting::Labels { labels, .. } => write_labels(labels, out),
+                    _ => {}
+                }
             }
         }
     }
@@ -445,6 +705,9 @@ impl Message {
             5 => 4,
             7 => 12,
             8 => 20,
+            9 => 4,
+            10 => 14,
+            11 => 6,
             _ => return Err(ParseError::Message(kind)),
         };
         if body.len() < least {
@@ -482,15 +745,45 @@ impl Message {
                 run_id: u32_at(body, 8),
                 records: read_records(u16_at(body, 6), &body[12..])?,
             },
-            _ => {
+            8 => {
                 let name_len = usize::from(u16_at(body, 2));
                 let name = body.get(20..20 + name_len).ok_or(ParseError::Body)?;
+                let patch = &body[20 + name_len..];
+                let patch = patch.get(..2 * usize::from(u16_at(body, 18)));
                 Self::Connect(Connect {
                     sink_id: u16_at(body, 0),
                     expected_revision: u32_at(body, 4),
                     source: stream_ref(u64_at(body, 8), u16_at(body, 16)),
                     name: read_name(name)?,
-                    patched: u16_at(body, 18) != 0,
+                    patch: read_patch(patch.ok_or(ParseError::Body)?),
+                })
+            }
+            9 => Self::GetLabels {
+                stream_id: u16_at(body, 0),
+                first: u16_at(body, 2),
+            },
+            10 => Self::Labels {
+                request: u32_at(body, 0),
+                revision: u32_at(body, 4),
+                stream_id: u16_at(body, 8),
+                first: u16_at(body, 10),
+                labels: read_labels(&body[12..])?,
+            },
+            _ => {
+                let (id, value) = (u16_at(body, 2), u16_at(body, 4));
+                Self::Set(match u16_at(body, 0) {
+                    1 => Setting::Name(read_name(&body[6..])?),
+                    2 => Setting::Locked(value != 0),
+                    3 => Setting::Delay {
+                        sink_id: id,
+                        delay_ms: value,
+                    },
+                    4 if body.len() >= 8 => Setting::Labels {
+                        stream_id: id,
+                        first: value,
+                        labels: read_labels(&body[6..])?,
+                    },
+                    _ => return Err(ParseError::Body),
                 })
             }
         })

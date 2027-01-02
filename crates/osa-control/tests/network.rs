@@ -6,7 +6,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use osa_control::*;
 use osa_protocol::{
-    Announcement, Connect, Envelope, Message, Outcome, Record, SinkStatus, StreamRef,
+    Announcement, Connect, Envelope, Health, Message, Outcome, Record, SILENT, Setting, SinkStatus,
+    StreamRef,
 };
 
 /// Time between polls.
@@ -64,6 +65,8 @@ struct Program {
     key: KeyState,
     /// What is on disk.
     saved: Connection,
+    /// The same for everything else, in order.
+    settings: Vec<Save>,
     gate: Gate,
     targets: Vec<Target>,
     session: u32,
@@ -138,6 +141,7 @@ impl World {
                 node: None,
                 key: KeyState::Ready(code(7).key()),
                 saved: Connection::default(),
+                settings: Vec::new(),
                 gate: Gate::Closed,
                 targets: Vec::new(),
                 session: 0,
@@ -188,6 +192,7 @@ impl World {
                 sink_id,
                 channels: 2,
                 manual: false,
+                least_delay_ms: 5,
             }),
             source: stream_id.map(|stream_id| SourceConfig {
                 stream_id,
@@ -302,13 +307,23 @@ impl World {
                 }
                 Action::Gate(gate) => self.programs[from].gate = gate,
                 Action::Targets(targets) => self.programs[from].targets = targets,
-                Action::Save(_) if self.save_slowly => {}
-                Action::Save(connection) => {
-                    let revision = connection.revision;
-                    self.programs[from].saved = connection;
+                Action::Save { .. } if self.save_slowly => {}
+                Action::Save { id, what } => {
                     let mut out = Vec::new();
-                    let node = self.programs[from].node.as_mut().unwrap();
-                    node.saved(revision, true, self.now, &mut out);
+                    let program = &mut self.programs[from];
+                    let node = program.node.as_mut().unwrap();
+                    match &what {
+                        Save::Connection(connection) => program.saved = connection.clone(),
+                        Save::Computer { name, locked } => {
+                            node.set_computer(name.clone(), *locked);
+                        }
+                        Save::Labels(labels) => node.set_labels(labels.clone()),
+                        Save::Delay(_) => {}
+                    }
+                    if !matches!(what, Save::Connection(_)) {
+                        program.settings.push(what);
+                    }
+                    node.saved(id, true, self.now, &mut out);
                     self.act(from, out);
                 }
             }
@@ -457,15 +472,25 @@ impl World {
         let order = Order {
             device_id: self.programs[sink].device_id,
             port: self.programs[sink].port,
-            connect: Connect {
+            message: Message::Connect(Connect {
                 sink_id: u16::from(self.programs[sink].role == Role::Listener),
                 expected_revision: revision,
                 source: source.map(|source| self.stream(source)),
                 name: "someone".into(),
-                patched: false,
-            },
+                patch: Vec::new(),
+            }),
         };
         self.controller.as_mut().unwrap().give(order, self.now);
+    }
+
+    fn set(&mut self, index: usize, setting: Setting) -> Outcome {
+        let order = Order {
+            device_id: self.programs[index].device_id,
+            port: self.programs[index].port,
+            message: Message::Set(setting),
+        };
+        self.controller.as_mut().unwrap().give(order, self.now);
+        self.outcome()
     }
 
     fn outcome(&mut self) -> Outcome {
@@ -1303,4 +1328,124 @@ fn what_a_program_says_is_complete() {
     let daw = controller.found().find(|f| f.device_id == 2).unwrap();
     let playing = |r: &Record| matches!(r, Record::Sink(s) if s.status == SinkStatus::Playing);
     assert!(daw.records.iter().any(playing));
+}
+
+#[test]
+fn settings_are_changed_once_even_if_packets_get_lost() {
+    for seed in 0..20 {
+        let mut world = World::new(300 + seed, &[Stage, Daw]);
+        world.start_all();
+        world.add_controller(7);
+        world.loss = 0.3;
+        world.run(5.0);
+        // Names for more channels than fit in one packet.
+        let names: Vec<_> = (1..=48)
+            .map(|n| format!("A rather long channel name {n}"))
+            .collect();
+        for (part, labels) in names.chunks(32).enumerate() {
+            let (first, labels) = (part as u16 * 32, labels.to_vec());
+            let setting = Setting::Labels {
+                stream_id: 0,
+                first,
+                labels,
+            };
+            assert_eq!(world.set(0, setting), Outcome::Ok);
+        }
+        let started = world.now;
+        loop {
+            world.step();
+            let controller = world.controller.as_ref().unwrap();
+            let stage = controller.found().find(|f| f.device_id == 1);
+            if stage.is_some_and(|stage| stage.labels.len() == 48 && stage.knows_labels()) {
+                break;
+            }
+            assert!(world.now - started < 60.0, "the names never arrive");
+        }
+        println!("{seed}: {:.1} s", world.now - started);
+        let controller = world.controller.as_ref().unwrap();
+        let stage = controller.found().find(|f| f.device_id == 1).unwrap();
+        assert_eq!(stage.labels, names);
+        assert_eq!(world.programs[0].settings.len(), 2);
+
+        assert_eq!(world.set(0, Setting::Name("Hall".into())), Outcome::Ok);
+        assert_eq!(world.set(0, Setting::Locked(true)), Outcome::Ok);
+        let refused = world.set(0, Setting::Name("Other".into()));
+        assert_eq!(refused, Outcome::Locked);
+        assert_eq!(world.set(0, Setting::Locked(false)), Outcome::Ok);
+        assert_eq!(world.programs[0].settings.len(), 5);
+    }
+}
+
+#[test]
+fn only_settings_that_make_sense_are_accepted() {
+    let mut world = World::new(20, &[Stage, Daw]);
+    world.start_all();
+    world.add_controller(7);
+    world.run(3.0);
+    let delay = |sink_id, delay_ms| Setting::Delay { sink_id, delay_ms };
+    // Nobody said yet that it can be changed.
+    assert_eq!(world.set(1, delay(0, 100)), Outcome::Unsupported);
+    let health = Health {
+        sink_id: 0,
+        adjustable: true,
+        ..Health::default()
+    };
+    world.programs[1].node.as_mut().unwrap().set_health(health);
+    assert_eq!(world.set(1, delay(0, 100)), Outcome::Ok);
+    assert_eq!(world.programs[1].settings, [Save::Delay(100)]);
+    assert_ne!(world.set(1, delay(0, 4)), Outcome::Ok);
+    assert_ne!(world.set(1, delay(0, 501)), Outcome::Ok);
+    assert_ne!(world.set(1, delay(1, 100)), Outcome::Ok);
+    assert_ne!(world.set(0, delay(0, 100)), Outcome::Ok);
+    let labels = Setting::Labels {
+        stream_id: 5,
+        first: 0,
+        labels: vec!["x".into()],
+    };
+    assert_ne!(world.set(0, labels), Outcome::Ok);
+    assert!(world.programs[0].settings.is_empty());
+    assert_eq!(world.programs[1].settings.len(), 1);
+}
+
+#[test]
+fn a_new_patch_does_not_interrupt_the_audio() {
+    let mut world = World::new(21, &[Stage, Daw]);
+    world.start_all();
+    world.add_controller(7);
+    world.run(3.0);
+    world.give(1, Some(0), 0);
+    assert_eq!(world.outcome(), Outcome::Ok);
+    world.time_to_play(1);
+    let connect = |patch: &[u16], revision| Connect {
+        sink_id: 0,
+        expected_revision: revision,
+        source: Some(StreamRef {
+            device_id: 1,
+            stream_id: 0,
+        }),
+        name: "computer 0".into(),
+        patch: patch.to_vec(),
+    };
+    for (revision, patch) in [(1, &[4, SILENT][..]), (2, &[1, 0]), (3, &[])] {
+        let order = Order {
+            device_id: 2,
+            port: 47_800,
+            message: Message::Connect(connect(patch, revision)),
+        };
+        let now = world.now;
+        world.controller.as_mut().unwrap().give(order, now);
+        assert_eq!(world.outcome(), Outcome::Ok);
+        for _ in 0..40 {
+            world.step();
+            assert!(world.plays(1));
+        }
+        assert_eq!(world.programs[1].saved.patch, patch);
+        let controller = world.controller.as_ref().unwrap();
+        let daw = controller.found().find(|f| f.device_id == 2).unwrap();
+        let record = Record::Patch {
+            sink_id: 0,
+            patch: patch.to_vec(),
+        };
+        assert!(daw.records.contains(&record));
+    }
 }

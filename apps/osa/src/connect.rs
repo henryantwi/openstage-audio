@@ -2,88 +2,37 @@
 
 use std::time::Duration;
 
-use osa_control::{Connection, Order, Wanted, explain_outcome, place, sink_name};
-use osa_live::settings::Settings;
-use osa_live::{
-    Computer, Desk, Port, device_id, folder, load_code, load_connection, save_connection,
-};
-use osa_protocol::{Connect, Outcome, SinkRecord, SinkStatus};
-use osa_transport::{DEFAULT_PORT, MIX_PORT};
+use osa_control::Controller;
+use osa_desk::map::{choose, unique};
+use osa_desk::{Change, Destination, Director, Source, View};
+use osa_live::load_code;
+use osa_protocol::SILENT;
+use serde_json::json;
 
-use crate::map::{Map, Sink, Source, choose, look, silent, unique};
-use crate::{Result, ask};
+use crate::{Out, Result, ask};
 
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time for audio to arrive after connecting.
 const WATCH: Duration = Duration::from_secs(8);
-/// The DAW's stream and its destination.
-const MIX: u16 = 1;
-const INPUTS: u16 = 0;
-/// This computer's destinations, and the ports of the programs they belong to.
-const LOCAL_SINKS: [(u16, u16, u16); 2] = [(INPUTS, DEFAULT_PORT, 48), (1, MIX_PORT, 2)];
-
-fn open() -> Result<Desk> {
-    let code = load_code()?;
-    let code = code.ok_or("this computer has no system code yet. Run \"osa pair\" first")?;
-    Ok(Desk::open(Some(code.key()))?)
-}
 
 /// Everyone on the network, and this computer's own programs even if they are closed.
-fn look_everywhere(desk: &mut Desk) -> Result<Map> {
-    println!("Looking for computers...\n");
-    let mut map = look(desk);
-    let (me, computer) = (device_id()?, Computer::load()?);
-    print_silent(&silent(desk, me));
-    // Without a valid file, the driver does not start at all.
-    let settings = Settings::load().unwrap_or_default();
-    for (sink_id, usual_port, channels) in LOCAL_SINKS {
-        let open = |sink: &Sink| (sink.device_id, sink.record.sink_id) == (me, sink_id);
-        // Once it was connected, or else the driver has been used here.
-        let file = match sink_id {
-            INPUTS => "status.txt".to_owned(),
-            _ => format!("connection-{sink_id}.txt"),
-        };
-        if map.sinks.iter().any(open) || !folder()?.join(file).exists() {
-            continue;
-        }
-        let Ok(connection) = load_connection(sink_id) else {
-            continue;
-        };
-        let (port, by_hand) = match sink_id {
-            INPUTS => (settings.port, settings.from.is_some()),
-            _ => (usual_port, false),
-        };
-        let status = if by_hand {
-            SinkStatus::Manual
-        } else {
-            SinkStatus::Idle
-        };
-        map.sinks.push(Sink {
-            name: place(&computer.name, &sink_name(sink_id)),
-            device_id: me,
-            port,
-            record: SinkRecord {
-                sink_id,
-                channels,
-                status,
-                reason: Outcome::Ok,
-                locked: computer.locked,
-                revision: connection.revision,
-                wanted: connection.wanted.as_ref().map(|wanted| wanted.stream),
-                wanted_name: connection.wanted.map_or_else(String::new, |w| w.name),
-            },
-            closed: true,
-        });
+pub fn open(out: Out) -> Result<(Director, View)> {
+    load_code()?.ok_or("this computer has no system code yet. Run \"osa pair\" first")?;
+    let mut director = Director::open(1.0)?;
+    out.say("Looking for computers...\n");
+    director.look();
+    let view = director.view();
+    if let Some(problem) = &view.problem {
+        return Err(problem.clone().into());
     }
-    map.sort();
-    Ok(map)
+    for name in silent(&view) {
+        out.say(&format!("{}\n", does_not_answer(name)));
+    }
+    Ok((director, view))
 }
 
-/// Names those that were found but do not answer.
-fn print_silent(names: &[String]) {
-    for name in names {
-        println!("{}\n", does_not_answer(name));
-    }
+fn silent(view: &View) -> impl Iterator<Item = &str> {
+    let silent = view.warnings.iter().filter(|w| w.kind == "no-answer");
+    silent.map(|warning| warning.about.as_str())
 }
 
 pub fn does_not_answer(name: &str) -> String {
@@ -93,7 +42,7 @@ pub fn does_not_answer(name: &str) -> String {
     )
 }
 
-pub fn print_strangers(desk: &Desk) {
+pub fn print_strangers(controller: &Controller) {
     for (has_key, what) in [
         (
             true,
@@ -101,8 +50,8 @@ pub fn print_strangers(desk: &Desk) {
         ),
         (false, "has no system code yet. Run \"osa pair\" there"),
     ] {
-        let strangers = desk.controller.strangers().iter();
-        let strangers = strangers.filter(|stranger| stranger.has_key == has_key);
+        let strangers = controller.strangers();
+        let strangers = strangers.iter().filter(|s| s.has_key == has_key);
         for name in unique(strangers.map(|stranger| stranger.name.as_str())) {
             println!("{name} was found too, but it {what}.");
         }
@@ -115,35 +64,109 @@ A DAW counts as closed while its audio device is: in REAPER, press play or click
 its window. An older version does not show up, and neither does an osa-send that was
 started with an address. If that is not it, run \"osa check\".";
 
-fn print_sources(map: &Map) {
+fn describe(source: &Source) -> String {
+    match (source.running, source.channels) {
+        (false, _) => "its audio device is not running".into(),
+        (true, 1) => "1 channel".into(),
+        (true, channels) => format!("{channels} channels"),
+    }
+}
+
+fn print_sources(view: &View) {
     println!("What can be heard:");
-    for (number, source) in map.sources.iter().enumerate() {
-        println!("  {}. {}: {}", number + 1, source.name, source.describe());
+    for (number, source) in view.sources.iter().enumerate() {
+        println!("  {}. {}: {}", number + 1, source.name, describe(source));
     }
-    if map.sources.is_empty() {
+    if view.sources.is_empty() {
         println!("  nothing");
     }
 }
 
-fn print_sinks(map: &Map) {
+fn print_destinations(view: &View) {
     println!("What can play it:");
-    for (number, sink) in map.sinks.iter().enumerate() {
-        println!("  {}. {}: {}", number + 1, sink.name, map.describe(sink));
+    for (number, destination) in view.destinations.iter().enumerate() {
+        let patched = if destination.patch.is_empty() {
+            ""
+        } else {
+            ", patched"
+        };
+        println!(
+            "  {}. {}: {}{patched}",
+            number + 1,
+            destination.name,
+            destination.text
+        );
     }
-    if map.sinks.is_empty() {
+    if view.destinations.is_empty() {
         println!("  nothing");
     }
 }
 
-pub fn list() -> Result<()> {
-    let mut desk = open()?;
-    let map = look_everywhere(&mut desk)?;
-    print_sources(&map);
+pub fn list(out: Out) -> Result<()> {
+    let (director, view) = open(out)?;
+    if out.json {
+        return out.data(&view);
+    }
+    print_sources(&view);
     println!();
-    print_sinks(&map);
+    print_destinations(&view);
     println!();
-    print_strangers(&desk);
+    director.controller().into_iter().for_each(print_strangers);
     println!("{NOT_ALL_THERE}");
+    Ok(())
+}
+
+/// How everything is doing, after watching it for a while.
+pub fn status(out: Out, seconds: u64) -> Result<()> {
+    let (mut director, mut view) = open(out)?;
+    if seconds > 0 {
+        out.say(&format!("Watching for {seconds} seconds...\n"));
+        let end = Duration::from_secs(seconds);
+        let mut next = std::time::Instant::now();
+        director.run(end, |director| {
+            if next.elapsed() > Duration::from_secs(1) {
+                next = std::time::Instant::now();
+                view = director.view();
+            }
+            false
+        });
+        view = director.view();
+    }
+    let programs = ["driver", "osa-send", "osa-listen"];
+    let programs: Vec<_> = programs
+        .into_iter()
+        .filter_map(osa_live::report::running)
+        .collect();
+    if out.json {
+        return out.data(&json!({"system": view, "programs_here": programs}));
+    }
+    for source in &view.sources {
+        println!("{}: {}", source.name, describe(source));
+        for listener in &source.listeners {
+            println!("    goes to {listener}");
+        }
+    }
+    for destination in &view.destinations {
+        println!("{}: {}", destination.name, destination.text);
+        if let Some(delay) = destination.delay_ms.filter(|_| destination.is_playing()) {
+            println!(
+                "    {delay} ms waiting time, {} ms of silence in {} seconds, {} packets late, \
+                 {} missing, {} repaired",
+                destination.silent_ms,
+                destination.played_seconds,
+                destination.packets_late,
+                destination.packets_missing,
+                destination.packets_recovered
+            );
+        }
+    }
+    println!();
+    for warning in &view.warnings {
+        println!("{}. {}.", warning.text, warning.advice);
+    }
+    if view.warnings.is_empty() {
+        println!("No problems.");
+    }
     Ok(())
 }
 
@@ -165,155 +188,185 @@ fn pick(names: &[&str], named: Option<&str>, question: &str) -> Result<usize> {
     }
 }
 
-fn pick_sink<'a>(map: &'a Map, named: Option<&str>) -> Result<&'a Sink> {
-    let names: Vec<_> = map.sinks.iter().map(|sink| sink.name.as_str()).collect();
+pub fn pick_destination<'a>(view: &'a View, named: Option<&str>) -> Result<&'a Destination> {
+    let names: Vec<_> = view.destinations.iter().map(|d| d.name.as_str()).collect();
     if names.is_empty() {
         return Err(format!("nothing that plays was found.\n\n{NOT_ALL_THERE}").into());
     }
-    Ok(&map.sinks[pick(&names, named, "Which one should play? Number:")?])
+    Ok(&view.destinations[pick(&names, named, "Which one should play? Number:")?])
 }
 
-pub fn connect(source: Option<&str>, destination: Option<&str>) -> Result<()> {
-    let mut desk = open()?;
-    let map = look_everywhere(&mut desk)?;
-    if map.sources.is_empty() {
-        print_strangers(&desk);
+pub fn pick_source<'a>(view: &'a View, named: Option<&str>) -> Result<&'a Source> {
+    let names: Vec<_> = view.sources.iter().map(|s| s.name.as_str()).collect();
+    if names.is_empty() {
         return Err(format!("nothing that sends audio was found.\n\n{NOT_ALL_THERE}").into());
     }
-    if source.is_none() {
-        print_sources(&map);
-    }
-    let names: Vec<_> = map.sources.iter().map(|s| s.name.as_str()).collect();
-    let source = &map.sources[pick(&names, source, "Which one should be heard? Number:")?];
-    if destination.is_none() {
-        println!();
-        print_sinks(&map);
-    }
-    let sink = pick_sink(&map, destination)?;
-    let same = source.stream.device_id == sink.device_id;
-    if same && (source.stream.stream_id, sink.record.sink_id) == (MIX, INPUTS) {
-        return Err("that would send the DAW's mix back into its own inputs, which howls".into());
-    }
-    if destination.is_none() {
-        println!();
-    }
-    change(&mut desk, sink, Some(source))
+    Ok(&view.sources[pick(&names, named, "Which one should be heard? Number:")?])
 }
 
-pub fn disconnect(destination: Option<&str>) -> Result<()> {
-    let mut desk = open()?;
-    let map = look_everywhere(&mut desk)?;
-    if destination.is_none() {
-        print_sinks(&map);
+pub fn connect(out: Out, source: Option<&str>, destination: Option<&str>) -> Result<()> {
+    let (mut director, view) = open(out)?;
+    if view.sources.is_empty() && !out.json {
+        director.controller().into_iter().for_each(print_strangers);
     }
-    let sink = pick_sink(&map, destination)?;
-    change(&mut desk, sink, None)
+    if source.is_none() && !view.sources.is_empty() {
+        print_sources(&view);
+    }
+    let source = pick_source(&view, source)?;
+    if destination.is_none() {
+        println!();
+        print_destinations(&view);
+    }
+    let named = destination;
+    let destination = pick_destination(&view, named)?;
+    if named.is_none() {
+        println!();
+    }
+    let done = director.change(Change::Connect {
+        destination: destination.id,
+        source: Some(source.id),
+        source_name: None,
+        patch: Vec::new(),
+    })?;
+    if destination.closed {
+        return out.done(&format!("Saved. {done}"));
+    }
+    out.say(&format!(
+        "Connected. {} will remember this.",
+        destination.name
+    ));
+    if !destination.patch.is_empty() {
+        out.say("Its old patch is gone: channel 1 plays channel 1, and so on.");
+    }
+    wait_for_audio(out, &mut director, destination, source)
 }
 
-fn change(desk: &mut Desk, sink: &Sink, source: Option<&Source>) -> Result<()> {
-    if sink.closed {
-        return change_closed(sink, source);
-    }
-    let order = Order {
-        device_id: sink.device_id,
-        port: sink.port,
-        connect: Connect {
-            sink_id: sink.record.sink_id,
-            expected_revision: sink.record.revision,
-            source: source.map(|source| source.stream),
-            name: source.map_or_else(String::new, |source| source.computer.clone()),
-            patched: false,
-        },
+/// That it was saved does not mean that there is anything to hear.
+fn wait_for_audio(
+    out: Out,
+    director: &mut Director,
+    destination: &Destination,
+    source: &Source,
+) -> Result<()> {
+    out.say("Waiting for the audio...");
+    let now = |director: &mut Director| {
+        let view = director.view();
+        view.destination(destination.id).cloned()
     };
-    desk.controller.give(order, desk.now());
-    desk.run(ANSWER_TIMEOUT, |controller| controller.outcome().is_some());
-    match desk.controller.outcome() {
-        Some(Outcome::Ok) => {}
-        Some(outcome) => {
-            let why = explain_outcome(outcome);
-            return Err(format!("{} was not changed: {why}", sink.name).into());
-        }
-        None => {
-            return Err(format!(
-                "{} did not answer. It may have changed or not. To find out, run \"osa list\"",
-                sink.name
-            )
-            .into());
-        }
-    }
-    let Some(source) = source else {
-        println!("{} is disconnected.", sink.name);
-        return Ok(());
-    };
-    println!("Connected. {} will remember this.", sink.name);
-
-    // That it was saved does not mean that there is anything to hear.
-    println!("Waiting for the audio...");
-    let find = |controller: &osa_control::Controller| {
-        let map = Map::new(&controller.found().collect::<Vec<_>>());
-        let id = (sink.device_id, sink.port);
-        let sink = map.sinks.iter().find(|s| (s.device_id, s.port) == id)?;
-        Some((sink.record.status, map.describe(sink)))
-    };
-    let playing =
-        |found: &Option<(SinkStatus, String)>| matches!(found, Some((SinkStatus::Playing, _)));
     // The old connection plays until the new one does, so look a bit longer.
-    desk.run(Duration::from_millis(1500), |_| false);
-    desk.run(WATCH, |controller| playing(&find(controller)));
-    let found = find(&desk.controller);
-    if playing(&found) {
-        println!("It works: {} is playing {}.", sink.name, source.name);
-        return Ok(());
+    director.run(Duration::from_millis(1500), |_| false);
+    let mut asked = std::time::Instant::now();
+    director.run(WATCH, |director| {
+        if asked.elapsed() < Duration::from_millis(100) {
+            return false;
+        }
+        asked = std::time::Instant::now();
+        now(director).is_some_and(|destination| destination.is_playing())
+    });
+    let now = now(director);
+    let (name, heard) = (&destination.name, &source.name);
+    if now.as_ref().is_some_and(Destination::is_playing) {
+        return out.done(&format!("It works: {name} is playing {heard}"));
     }
-    let now = found.map_or_else(|| "it is gone".to_owned(), |(_, text)| text);
-    println!("No audio yet. {}: {now}.", sink.name);
-    if !source.running {
-        println!(
-            "It starts by itself once the device of {} runs.",
-            source.name
-        );
+    let now = now.map_or_else(|| "it is gone".to_owned(), |destination| destination.text);
+    let advice = if source.running {
+        "It keeps trying. If nothing changes, run \"osa check\" on both computers".to_owned()
     } else {
-        println!("It keeps trying. If nothing changes, run \"osa check\" on both computers.");
-    }
-    Ok(())
+        format!("It starts by itself once the device of {heard} runs")
+    };
+    out.done(&format!("No audio yet. {name}: {now}. {advice}"))
 }
 
-/// Changes what a program on this computer will play when it is started.
-fn change_closed(sink: &Sink, source: Option<&Source>) -> Result<()> {
-    let refusal = if sink.record.status == SinkStatus::Manual {
-        Some(Outcome::Manual)
-    } else if sink.record.locked {
-        Some(Outcome::Locked)
-    } else {
-        None
-    };
-    if let Some(refusal) = refusal {
-        let why = explain_outcome(refusal);
-        return Err(format!("{} was not changed: {why}", sink.name).into());
+pub fn disconnect(out: Out, destination: Option<&str>) -> Result<()> {
+    let (mut director, view) = open(out)?;
+    if destination.is_none() {
+        print_destinations(&view);
     }
-    // While we have the port, the program cannot start and write the same file.
-    let _closed = Port::open(([0, 0, 0, 0], sink.port).into()).map_err(|_| {
+    let destination = pick_destination(&view, destination)?;
+    out.done(&director.change(Change::Connect {
+        destination: destination.id,
+        source: None,
+        source_name: None,
+        patch: Vec::new(),
+    })?)
+}
+
+/// Shows which channel goes where, or changes that.
+pub fn patch(out: Out, destination: &str, changes: &[&str]) -> Result<()> {
+    let (mut director, view) = open(out)?;
+    let destination = pick_destination(&view, Some(destination))?;
+    let source = destination.source.and_then(|id| view.source(id));
+    if changes.is_empty() {
+        return show_patch(out, destination, source);
+    }
+    let id = destination.source.ok_or_else(|| {
         format!(
-            "{} was not changed, because another program uses its port: one that is just \
-                 starting, an older version, or osa-receive. Close it, or try again in a moment",
-            sink.name
+            "{} is not connected to anything yet. Run \"osa connect\" first",
+            destination.name
         )
     })?;
-    let connection = Connection {
-        revision: sink.record.revision.wrapping_add(1),
-        wanted: source.map(|source| Wanted {
-            stream: source.stream,
-            name: source.computer.clone(),
-            address: None,
-        }),
+    let patch = match changes {
+        ["straight"] => Vec::new(),
+        changes => osa_desk::parse_patch(changes, destination.whole_patch())?,
     };
-    save_connection(sink.record.sink_id, &connection)?;
-    match source {
-        Some(source) => println!(
-            "Saved. {} will play {} when it is opened.",
-            sink.name, source.name
-        ),
-        None => println!("{} is disconnected.", sink.name),
+    let beyond = source
+        .filter(|source| source.channels > 0)
+        .and_then(|source| {
+            let heard = patch.iter().filter(|&&channel| channel != SILENT);
+            let highest = heard.max().filter(|&&channel| channel >= source.channels);
+            // Straight patches may go on beyond what the source has.
+            highest
+                .filter(|_| !changes.is_empty())
+                .map(|_| source.channels)
+        });
+    let mut done = director.change(Change::Connect {
+        destination: destination.id,
+        source: Some(id),
+        source_name: destination.source_name.clone(),
+        patch,
+    })?;
+    if let Some(channels) = beyond {
+        done += &format!(". It has {channels} channels, so those above are silent");
+    }
+    out.done(&done)
+}
+
+fn show_patch(out: Out, destination: &Destination, source: Option<&Source>) -> Result<()> {
+    let patch = destination.whole_patch();
+    if out.json {
+        return out.data(destination);
+    }
+    println!("{}: {}\n", destination.name, destination.text);
+    let silent = source.map_or(u16::MAX, |source| source.channels.max(1));
+    for (channel, from) in patch.iter().enumerate() {
+        let from = match from.filter(|&from| from < silent) {
+            None => "off".to_owned(),
+            Some(from) => match source.and_then(|source| source.channel_name(from)) {
+                Some(name) => format!("{} ({name})", from + 1),
+                None => (from + 1).to_string(),
+            },
+        };
+        println!("  {:>3} plays {from}", channel + 1);
     }
     Ok(())
+}
+
+/// Makes the same change to something found by its name.
+pub fn change(out: Out, make: impl FnOnce(&View) -> Result<Vec<Change>>) -> Result<()> {
+    let (mut director, view) = open(out)?;
+    let mut done = Vec::new();
+    for change in make(&view)? {
+        done.push(director.change(change)?);
+    }
+    done.dedup();
+    out.done(&done.join(". "))
+}
+
+/// The computer with this name, or this one.
+pub fn pick_computer(view: &View, name: &str) -> Result<u64> {
+    let names: Vec<_> = view.computers.iter().map(|c| c.name.as_str()).collect();
+    if names.is_empty() {
+        return Err(format!("no other computers were found.\n\n{NOT_ALL_THERE}").into());
+    }
+    Ok(view.computers[choose(&names, name)?].device)
 }

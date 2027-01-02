@@ -6,7 +6,7 @@ use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use osa_control::{Connection, KeyState, SystemCode, Wanted};
-use osa_protocol::{StreamRef, name_is_valid};
+use osa_protocol::{MAX_CHANNELS, SILENT, StreamRef, label_is_valid, name_is_valid};
 
 /// Uses another folder, mainly for tests.
 const OVERRIDE: &str = "OSA_FOLDER";
@@ -43,7 +43,7 @@ fn write_beside(path: &Path, content: &[u8]) -> io::Result<PathBuf> {
 
 /// Replaces a file, so that there is always either the old one or the new one, even
 /// if the power fails.
-pub(crate) fn write(path: &Path, content: &[u8]) -> io::Result<()> {
+pub fn write(path: &Path, content: &[u8]) -> io::Result<()> {
     let temporary = write_beside(path, content)?;
     fs::rename(&temporary, path).inspect_err(|_| {
         let _ = fs::remove_file(&temporary);
@@ -65,7 +65,7 @@ pub(crate) fn write_new(path: &Path, content: &[u8]) -> io::Result<()> {
 }
 
 /// Splits `name = value` lines, and leaves out comments.
-fn lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
+pub(crate) fn lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
     let text = text.trim_start_matches('\u{feff}');
     let lines = text.lines().filter(|line| !line.starts_with('#'));
     lines.filter_map(|line| {
@@ -183,6 +183,7 @@ fn parse_connection(text: &str) -> Option<Connection> {
             "source_name" if name_is_valid(value) => name = value.to_owned(),
             // Only a shortcut, so a mistake does not matter.
             "last_address" => address = value.parse().ok(),
+            "patch" => connection.patch = parse_patch(value)?,
             // A newer version would say so with its number.
             _ => {}
         }
@@ -197,6 +198,15 @@ fn parse_connection(text: &str) -> Option<Connection> {
         address,
     });
     Some(connection)
+}
+
+/// Channels are counted from 1 here, as people do, and 0 is silence.
+fn parse_patch(text: &str) -> Option<Vec<u16>> {
+    let channel = |text: &str| match text.parse::<u16>().ok()? {
+        0 => Some(SILENT),
+        number => Some(number - 1),
+    };
+    text.split_whitespace().map(channel).collect()
 }
 
 fn describe_connection(connection: &Connection) -> String {
@@ -217,6 +227,16 @@ fn describe_connection(connection: &Connection) -> String {
             let _ = writeln!(text, "last_address = {address}");
         }
     }
+    if !connection.patch.is_empty() {
+        let patch = crate::report::readable_patch(&connection.patch);
+        let patch: Vec<_> = patch.iter().map(u16::to_string).collect();
+        let _ = writeln!(
+            text,
+            "# For each channel, the channel of the source that it plays, or 0 for silence\n\
+             patch = {}",
+            patch.join(" ")
+        );
+    }
     text
 }
 
@@ -227,6 +247,43 @@ pub fn save_connection(sink_id: u16, connection: &Connection) -> io::Result<()> 
         let _ = fs::copy(&path, path.with_extension("bad"));
     }
     write(&path, describe_connection(connection).as_bytes())
+}
+
+pub(crate) fn labels_path(stream_id: u16) -> io::Result<PathBuf> {
+    Ok(folder()?.join(format!("channels-{stream_id}.txt")))
+}
+
+/// What people call the channels of a stream of this computer. Those at the end that have
+/// no name are left out.
+pub fn load_labels(stream_id: u16) -> io::Result<Vec<String>> {
+    let text = match fs::read_to_string(labels_path(stream_id)?) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    Ok(parse_labels(&text))
+}
+
+fn parse_labels(text: &str) -> Vec<String> {
+    let mut labels = Vec::new();
+    for (channel, label) in lines(text) {
+        let channel = channel.parse().unwrap_or(0);
+        if (1..=usize::from(MAX_CHANNELS)).contains(&channel) && label_is_valid(label) {
+            labels.resize(labels.len().max(channel), String::new());
+            labels[channel - 1] = label.to_owned();
+        }
+    }
+    labels
+}
+
+pub fn save_labels(stream_id: u16, labels: &[String]) -> io::Result<()> {
+    let mut text = String::from("# What the channels are called\n");
+    for (index, label) in labels.iter().enumerate() {
+        if !label.is_empty() {
+            let _ = writeln!(text, "{} = {label}", index + 1);
+        }
+    }
+    write(&labels_path(stream_id)?, text.as_bytes())
 }
 
 #[cfg(test)]
@@ -245,14 +302,22 @@ mod tests {
                 name: "Stage #2 = left".into(),
                 address: "192.168.1.20:47802".parse().ok(),
             }),
+            patch: vec![4, SILENT, 0],
         };
         let text = describe_connection(&connection);
         assert_eq!(parse_connection(&text), Some(connection));
         let empty = Connection {
             revision: 3,
             wanted: None,
+            patch: Vec::new(),
         };
         assert_eq!(parse_connection(&describe_connection(&empty)), Some(empty));
+    }
+
+    #[test]
+    fn channel_names_are_read_however_they_were_written() {
+        let text = "3 = Kick = loud\n# 1 = no\n1=Vocal\nx = y\n2000 = far\n0 = zero\n";
+        assert_eq!(parse_labels(text), ["Vocal", "", "Kick = loud"]);
     }
 
     #[test]
@@ -264,6 +329,7 @@ mod tests {
             "version = 1\nrevision = 1\nsource = 12",
             "version = 1\nrevision = 1\nsource = xyz:0",
             "revision = 1\nsource = 12:0",
+            "version = 1\nrevision = 1\npatch = 1 x",
         ] {
             assert_eq!(parse_connection(text), None, "{text:?}");
         }

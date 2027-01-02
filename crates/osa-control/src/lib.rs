@@ -18,11 +18,13 @@ mod words;
 
 pub use code::{CodeError, Key, SystemCode};
 pub use controller::{Controller, Found, Order, Stranger};
-pub use node::{Node, NodeConfig, NodeStatus};
+pub use node::{DELAYS_MS, MAX_PATCH, Node, NodeConfig, NodeStatus, tidy_patch};
 pub use peers::Adapter;
 pub use sink::{Connection, SinkConfig, SinkView, Wanted};
 pub use source::{MAX_LISTENERS, SourceConfig, Target};
-pub use words::{explain_outcome, explain_sink, place, sink_name, stream_name};
+pub use words::{
+    explain_outcome, explain_sink, level_in_db, level_of, place, sink_name, stream_name,
+};
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 
@@ -42,8 +44,22 @@ pub enum Action {
     Gate(Gate),
     /// Send audio to exactly these receivers from now on.
     Targets(Vec<Target>),
-    /// Write this to disk, and then call `Node::saved`.
-    Save(Connection),
+    /// Write this to disk, and then call `Node::saved` with the same number.
+    Save { id: u64, what: Save },
+}
+
+/// Something that outlives the program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Save {
+    Connection(Connection),
+    Computer {
+        name: String,
+        locked: bool,
+    },
+    /// How long the destination holds audio, in milliseconds.
+    Delay(u16),
+    /// What people call the channels of the stream.
+    Labels(Vec<String>),
 }
 
 /// Which audio to accept.

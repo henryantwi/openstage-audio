@@ -70,6 +70,12 @@ def record(kind, body):
     return struct.pack(">HH", kind, len(body)) + body
 
 
+def labels(*names):
+    """Each name after one byte with its length."""
+    names = [name.encode() for name in names]
+    return struct.pack(">H", len(names)) + b"".join(bytes([len(n)]) + n for n in names)
+
+
 STEREO = dict(
     device=0x0102030405060708, session=0x11223344, stream=7, sequence=0xFFFFFFFF,
     rate=48000, timestamp=0x0000000100000002, total=2, first=0, channels=2, frames=3,
@@ -125,6 +131,25 @@ VECTORS = {
     "control-connect": control(8, struct.pack(
         ">HHIQHH", 1, 6, 7, 0xA0B0C0D0E0F00010, 0, 0) + b"Studio", counter=6),
     "control-disconnect": control(8, struct.pack(">HHIQHH", 1, 0, 8, 0, 0, 0), counter=7),
+    # Destination channel 1 plays channel 5, channel 2 nothing and channel 3 channel 1.
+    "control-connect-patched": control(8, struct.pack(
+        ">HHIQHH", 1, 6, 7, 0xA0B0C0D0E0F00010, 0, 3) + b"Studio"
+        + struct.pack(">HHH", 4, 0xFFFF, 0), counter=8),
+    "control-get-labels": control(9, struct.pack(">HH", 0, 32), counter=9),
+    "control-labels": control(10, struct.pack(">IIHH", 9, 0x12345678, 0, 32)
+        + labels("Kick", "", "Bühne"), counter=10),
+    "control-set-name": control(11, struct.pack(">HHH", 1, 0, 0) + b"Stage", counter=11),
+    "control-set-locked": control(11, struct.pack(">HHH", 2, 0, 1), counter=12),
+    "control-set-delay": control(11, struct.pack(">HHH", 3, 1, 350), counter=13),
+    "control-set-labels": control(11, struct.pack(">HHH", 4, 0, 7)
+        + labels("Vocal", "Bass DI"), counter=14),
+    # What newer programs add to their state.
+    "control-state-details": control(7, struct.pack(">IHHI", 6, 0, 5, 0x99AABBCC)
+        + record(5, struct.pack(">HHHH", 1, 4, 0xFFFF, 0))
+        + record(6, struct.pack(">HH", 0, 0) + bytes([0, 40, 255]))
+        + record(6, struct.pack(">HH", 1, 1) + bytes([12]))
+        + record(7, struct.pack(">HHHHIIIIIII", 1, 200, 1, 311, 1000, 7, 6, 5, 40, 3, 60))
+        + record(8, struct.pack(">HHHHI", 1, 2, 3, 1, 0x12345678)), counter=15),
 }
 
 if __name__ == "__main__":

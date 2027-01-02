@@ -1,6 +1,6 @@
 //! Explains how things are going, in the same words everywhere.
 
-use osa_protocol::{Outcome, SinkStatus, StreamRef};
+use osa_protocol::{Level, NO_LEVEL, Outcome, SinkStatus, StreamRef};
 
 use crate::NodeStatus;
 
@@ -20,6 +20,22 @@ pub fn stream_name(stream_id: u16) -> String {
 
 pub fn sink_name(sink_id: u16) -> String {
     name(&SINKS, sink_id)
+}
+
+/// Turns a peak, where 2^31 is full scale, into a level.
+pub fn level_of(peak: u32) -> Level {
+    if peak == 0 {
+        return NO_LEVEL;
+    }
+    let decibels = 20.0 * (f64::from(peak) / f64::from(1_u32 << 31)).log10();
+    (-2.0 * decibels)
+        .round()
+        .clamp(0.0, f64::from(NO_LEVEL - 1)) as Level
+}
+
+/// Decibels, where 0 is full scale, or None for complete silence.
+pub fn level_in_db(level: Level) -> Option<f32> {
+    (level != NO_LEVEL).then(|| f32::from(level) / -2.0)
 }
 
 /// Why an instruction or a request was refused.
@@ -90,6 +106,7 @@ impl NodeStatus {
             SinkStatus::Manual | SinkStatus::Unreadable
         );
         match self.has_key {
+            false if self.is_starting => "starting".into(),
             false if !special => {
                 "waiting for audio from any computer. To connect computers by name, \
                  run \"osa pair\""

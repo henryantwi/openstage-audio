@@ -132,6 +132,7 @@ impl World {
             saved: Connection {
                 revision: 1,
                 wanted: (n != SOURCE).then(|| wanted.clone()),
+                patch: Vec::new(),
             },
             gate: Gate::Closed,
             targets: Vec::new(),
@@ -162,6 +163,7 @@ impl World {
                 sink_id: 0,
                 channels: 48,
                 manual: false,
+                least_delay_ms: 5,
             }),
             source: (index == SOURCE).then(|| SourceConfig {
                 stream_id: 0,
@@ -256,12 +258,13 @@ impl World {
                 Action::Broadcast { to, packet } => self.broadcast(index, to, &packet),
                 Action::Gate(gate) => self.programs[index].gate = gate,
                 Action::Targets(targets) => self.programs[index].targets = targets,
-                Action::Save(connection) => {
-                    let revision = connection.revision;
-                    self.programs[index].saved = connection;
+                Action::Save { id, what } => {
+                    if let Save::Connection(connection) = what {
+                        self.programs[index].saved = connection;
+                    }
                     let mut out = Vec::new();
                     let node = self.programs[index].node.as_mut().unwrap();
-                    node.saved(revision, true, self.now, &mut out);
+                    node.saved(id, true, self.now, &mut out);
                     self.act(index, out);
                 }
             }

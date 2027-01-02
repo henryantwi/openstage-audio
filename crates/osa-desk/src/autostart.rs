@@ -9,7 +9,7 @@ const PROGRAMS: [&str; 2] = ["osa-send", "osa-listen"];
 
 /// A command line for Windows, which splits it at spaces that are not in quotes.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn command_line(program: &str, options: &[&str]) -> Result<String> {
+pub(crate) fn command_line(program: &str, options: &[&str]) -> Result<String> {
     let mut line = format!("\"{program}\"");
     for option in options {
         if option.contains('"') || option.ends_with('\\') {
@@ -94,55 +94,57 @@ mod system {
         format!("OpenStage Audio {program}")
     }
 
-    pub fn show() -> Result<()> {
+    /// The command lines of the programs that start with Windows.
+    pub fn list() -> Result<Vec<(&'static str, String)>> {
         let (run, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN)?;
-        let mut any = false;
-        for program in PROGRAMS {
-            if let Ok(line) = run.get_value::<String, _>(entry(program)) {
-                println!("Starts with Windows: {line}");
-                any = true;
-            }
-        }
-        if !any {
-            println!("Nothing of OpenStage Audio starts with Windows.");
+        let line = |program| Some((program, run.get_value(entry(program)).ok()?));
+        Ok(PROGRAMS.into_iter().filter_map(line).collect())
+    }
+
+    /// Starts a command line with Windows, or stops doing that.
+    pub fn set(program: &str, line: Option<&str>) -> Result<()> {
+        let program = known(program)?;
+        let (run, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN)?;
+        match line {
+            Some(line) => run.set_value(entry(program), &line)?,
+            None => match run.delete_value(entry(program)) {
+                Err(err) if err.kind() != ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
+            },
         }
         Ok(())
     }
 
-    pub fn on(program: &str, options: &[&str]) -> Result<()> {
+    /// Returns the command line that Windows will use.
+    pub fn on(program: &str, options: &[&str]) -> Result<String> {
         let (program, path) = find(program)?;
         try_out(program, &path, options)?;
         let line = command_line(&path.to_string_lossy(), options)?;
-        let (run, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN)?;
-        run.set_value(entry(program), &line)?;
-        println!(
-            "This starts when you log in to Windows:\n  {line}\n\
-             Do not move that file. To stop it, run \"osa autostart off\"."
-        );
-        Ok(())
+        set(program, Some(&line))?;
+        Ok(line)
     }
 
     pub fn off() -> Result<()> {
-        let (run, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN)?;
-        for program in PROGRAMS {
-            match run.delete_value(entry(program)) {
-                Err(err) if err.kind() != ErrorKind::NotFound => return Err(err.into()),
-                _ => {}
-            }
-        }
-        println!("Nothing of OpenStage Audio starts with Windows any more.");
-        Ok(())
+        PROGRAMS
+            .into_iter()
+            .try_for_each(|program| set(program, None))
     }
 }
 
 #[cfg(windows)]
-pub use system::{off, on, show};
+pub use system::{list, off, on, set};
 
 #[cfg(not(windows))]
 const ONLY_WINDOWS: &str = "this only works on Windows";
 
 #[cfg(not(windows))]
-pub fn show() -> Result<()> {
+pub fn list() -> Result<Vec<(&'static str, String)>> {
+    Err(ONLY_WINDOWS.into())
+}
+
+#[cfg(not(windows))]
+pub fn set(program: &str, _: Option<&str>) -> Result<()> {
+    known(program)?;
     Err(ONLY_WINDOWS.into())
 }
 
@@ -152,7 +154,7 @@ pub fn off() -> Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn on(program: &str, _: &[&str]) -> Result<()> {
+pub fn on(program: &str, _: &[&str]) -> Result<String> {
     known(program)?;
     Err(ONLY_WINDOWS.into())
 }

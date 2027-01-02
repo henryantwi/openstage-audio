@@ -1,19 +1,21 @@
 //! Connects the computers of an OpenStage Audio system, and shows how they are doing.
 
-mod autostart;
 mod check;
 mod connect;
-mod map;
+mod logs;
 mod pair;
+mod setup;
+mod window;
 
-use std::error::Error;
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
+use osa_desk::{Change, Result, autostart, number_of};
 use osa_live::Computer;
-use osa_protocol::{MAX_NAME_LEN, name_is_valid};
+use serde::Serialize;
+use serde_json::json;
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+use connect::{change, pick_computer, pick_destination, pick_source};
 
 const USAGE: &str = "\
 Connects the computers of an OpenStage Audio system.
@@ -23,6 +25,7 @@ Start here, on each computer:
 
 Then, on any of them:
   osa list                   Show all computers, and who hears whom
+  osa status [seconds]       Show how well it works, and what is wrong
   osa connect                Choose what a computer plays. It remembers that
   osa disconnect             Make a computer play nothing
 
@@ -30,28 +33,86 @@ With names instead of questions:
   osa connect <source> <destination>      For example: osa connect stage studio
   osa disconnect <destination>
 
-This computer:
-  osa name <new name>        Change what the others call it
-  osa lock, osa unlock       Stop others from changing its connections, or let them
+Single channels:
+  osa patch <destination>                 Show which channel plays which
+  osa patch <destination> 1=5 3-8=17-22   Input 1 plays channel 5, and so on. Off: 2=off
+  osa patch <destination> straight        Input 1 plays channel 1, and so on
+  osa label <source> <channel> <name>...  Name a channel, and the ones after it
+  osa delay <destination> <ms>            Change how long it waits for late audio
+
+Everything at once:
+  osa setup save <name>      Save how everything is connected now
+  osa setup apply <name>     Bring that back
+  osa setup list, osa setup show <name>, osa setup delete <name>
+
+A computer, which is this one unless you name another:
+  osa name <new name> [computer]          Change what the others call it
+  osa lock [computer], osa unlock [computer]
+                             Stop anyone from changing it by accident, or allow it again
   osa code                   Show the system code, to type it in elsewhere
   osa pair --new             Replace the system code
   osa check                  Look for problems with the network and the firewall
+  osa logs                   Show what happened. Options: osa logs --help
   osa autostart <program>    Start a program with Windows, such as:
                              osa autostart osa-send --device wing --host asio
-  osa autostart off          Stop doing that";
+  osa autostart off          Stop doing that
+
+The windows:
+  osa controller, osa soundcard           Open them. More: osa controller --help
+
+For scripts, --json makes list, status, logs and all changes answer with JSON.";
+
+/// Says things to people, or to programs.
+#[derive(Clone, Copy)]
+pub struct Out {
+    pub json: bool,
+}
+
+impl Out {
+    /// Something that only people want to know.
+    pub fn say(self, text: &str) {
+        if !self.json {
+            println!("{text}");
+        }
+    }
+
+    /// The result of a change.
+    pub fn done(self, text: &str) -> Result<()> {
+        if self.json {
+            return self.data(&json!({"ok": true, "message": text}));
+        }
+        println!("{text}.");
+        Ok(())
+    }
+
+    pub fn data(self, data: &impl Serialize) -> Result<()> {
+        println!("{}", serde_json::to_string_pretty(data)?);
+        Ok(())
+    }
+}
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    match run(&arguments) {
+    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    // Options of a program that is started with Windows are not for us.
+    let ours = arguments.first().is_none_or(|first| first != "autostart");
+    let json = ours && arguments.iter().any(|argument| argument == "--json");
+    if ours {
+        arguments.retain(|argument| argument != "--json");
+    }
+    match run(Out { json }, &arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err}");
+            if json {
+                println!("{:#}", json!({"ok": false, "message": err.to_string()}));
+            } else {
+                eprintln!("error: {err}");
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(arguments: &[String]) -> Result<()> {
+fn run(out: Out, arguments: &[String]) -> Result<()> {
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments.as_slice() {
         [] | ["help" | "--help" | "-h"] => {
@@ -61,48 +122,99 @@ fn run(arguments: &[String]) -> Result<()> {
         ["pair"] => pair::pair(false),
         ["pair", "--new"] => pair::pair(true),
         ["code"] => pair::show(),
-        ["list"] => connect::list(),
-        ["connect"] => connect::connect(None, None),
-        ["connect", source, destination] => connect::connect(Some(source), Some(destination)),
-        ["disconnect"] => connect::disconnect(None),
-        ["disconnect", destination] => connect::disconnect(Some(destination)),
-        ["name", name] => rename(name),
-        ["lock"] => lock(true),
-        ["unlock"] => lock(false),
+        ["list"] => connect::list(out),
+        ["status"] => connect::status(out, 0),
+        ["status", seconds] => connect::status(out, seconds.parse()?),
+        ["connect"] => connect::connect(out, None, None),
+        ["connect", source, destination] => connect::connect(out, Some(source), Some(destination)),
+        ["disconnect"] => connect::disconnect(out, None),
+        ["disconnect", destination] => connect::disconnect(out, Some(destination)),
+        ["patch", destination, changes @ ..] => connect::patch(out, destination, changes),
+        ["label", source, channel, names @ ..] if !names.is_empty() => {
+            let first = number_of(channel)?.ok_or("channels start at 1")?;
+            let names = names.iter().map(|name| name.trim().to_owned()).collect();
+            change(out, |view| {
+                let source = pick_source(view, Some(source))?.id;
+                Ok(Change::names(source, first, names))
+            })
+        }
+        ["delay", destination, delay] => {
+            let delay_ms = delay.trim_end_matches("ms").trim().parse()?;
+            change(out, |view| {
+                let destination = pick_destination(view, Some(destination))?.id;
+                Ok(vec![Change::Delay {
+                    destination,
+                    delay_ms,
+                }])
+            })
+        }
+        ["name", name] => rename(out, name),
+        ["name", name, computer] => change(out, |view| {
+            Ok(vec![Change::Rename {
+                device: pick_computer(view, computer)?,
+                name: (*name).to_owned(),
+            }])
+        }),
+        ["lock"] => lock(out, true),
+        ["unlock"] => lock(out, false),
+        [what @ ("lock" | "unlock"), computer] => change(out, |view| {
+            Ok(vec![Change::Lock {
+                device: pick_computer(view, computer)?,
+                locked: *what == "lock",
+            }])
+        }),
+        ["setup"] | ["setup", "list"] => setup::list(out),
+        ["setup", "save", name] => setup::save(out, name),
+        ["setup", "apply", name] => setup::apply(out, name),
+        ["setup", "show", name] => setup::show(out, name),
+        ["setup", "delete", name] => setup::delete(out, name),
         ["check"] => check::check(),
-        ["autostart"] => autostart::show(),
-        ["autostart", "off"] => autostart::off(),
-        ["autostart", program, options @ ..] => autostart::on(program, options),
+        ["logs", options @ ..] => logs::logs(out, options),
+        [name @ ("controller" | "soundcard"), words @ ..] => window::window(out, name, words),
+        ["autostart"] => {
+            let lines = autostart::list()?;
+            for (_, line) in &lines {
+                println!("Starts with Windows: {line}");
+            }
+            if lines.is_empty() {
+                println!("Nothing of OpenStage Audio starts with Windows.");
+            }
+            Ok(())
+        }
+        ["autostart", "off"] => {
+            autostart::off()?;
+            println!("Nothing of OpenStage Audio starts with Windows any more.");
+            Ok(())
+        }
+        ["autostart", program, options @ ..] => {
+            let line = autostart::on(program, options)?;
+            println!("From now on, this starts with Windows:\n  {line}");
+            Ok(())
+        }
         _ => Err(format!("this is not something osa can do\n\n{USAGE}").into()),
     }
 }
 
-fn rename(name: &str) -> Result<()> {
+/// Needs no network, so it works before anything else does.
+fn rename(out: Out, name: &str) -> Result<()> {
     let name = name.trim();
-    if name.is_empty() || !name_is_valid(name) || name.contains(['/', '#']) {
-        return Err(format!(
-            "a name has 1 to {MAX_NAME_LEN} letters, without / and #. \
-             Put it in quotes if it has spaces"
-        )
-        .into());
-    }
+    osa_desk::check_name(name)
+        .map_err(|problem| format!("{problem}. Put it in quotes if it has spaces"))?;
     let mut computer = Computer::load()?;
     computer.name = name.to_owned();
     computer.save()?;
-    println!("This computer is now called {name}.");
-    Ok(())
+    out.done(&format!("This computer is now called {name}"))
 }
 
-fn lock(locked: bool) -> Result<()> {
+fn lock(out: Out, locked: bool) -> Result<()> {
     let mut computer = Computer::load()?;
     computer.locked = locked;
     computer.save()?;
-    if locked {
-        println!("Locked. What this computer plays cannot be changed until \"osa unlock\".");
+    out.done(if locked {
+        "Locked. What this computer plays cannot be changed until \"osa unlock\""
     } else {
-        println!("Unlocked. Any computer with the system code can change what this one plays.");
-    }
-    Ok(())
+        "Unlocked. Any computer with the system code can change what this one plays"
+    })
 }
 
 /// Asks a question and returns the answer.

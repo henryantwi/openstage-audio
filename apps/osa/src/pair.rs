@@ -3,9 +3,9 @@
 use std::time::Duration;
 
 use osa_control::SystemCode;
+use osa_desk::map::unique;
 use osa_live::{Desk, load_code, random_id, save_code};
 
-use crate::map::unique;
 use crate::{Result, ask, ask_yes_or_no};
 
 const LISTEN: Duration = Duration::from_millis(2500);
@@ -39,7 +39,7 @@ pub fn pair(replace: bool) -> Result<()> {
     let (with, without): (Vec<_>, Vec<_>) = desk
         .controller
         .strangers()
-        .iter()
+        .into_iter()
         .partition(|other| other.has_key);
     for (others, what) in [(&with, "with a system code"), (&without, "without one yet")] {
         if !others.is_empty() {

@@ -10,8 +10,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 
 use osa_protocol::{Arrival, MediaPacket, SequenceTracker};
+
+use crate::Controls;
 
 /// Frames the buffer can hold. Also limits the longest usable delay.
 const CAPACITY: usize = 1 << 15;
@@ -53,6 +56,7 @@ struct Live {
     source: (u64, u16),
     session: u32,
     first_timestamp: u64,
+    /// How many channels of the stream are stored.
     channels: usize,
     tracker: SequenceTracker,
     last_packet: f64,
@@ -65,6 +69,8 @@ struct Live {
     bad_windows: u32,
     /// Next position to play, once playback has been lined up.
     position: Option<i64>,
+    /// What comes before this was played already, before the delay grew.
+    played_until: i64,
     integral: f64,
     speed: f64,
     /// Missing frames at the end of what we have. They only count as silence if
@@ -73,8 +79,11 @@ struct Live {
 }
 
 pub struct Player {
+    /// The most channels of a stream that are stored, and how many are played.
     channels: usize,
+    outputs: usize,
     rate: f64,
+    controls: Arc<Controls>,
     delay: f64,
     samples: Vec<i32>,
     /// The position each stored sample belongs to, so old audio is never replayed.
@@ -86,11 +95,21 @@ pub struct Player {
 impl Player {
     /// Plays up to `channels` channels, `delay` seconds after the fastest packets.
     pub fn new(channels: usize, sample_rate: u32, delay: f64) -> Self {
+        let delay = Duration::from_secs_f64(delay);
+        let controls = Arc::new(Controls::new(channels, delay));
+        Self::with_controls(channels, sample_rate, controls)
+    }
+
+    /// Plays what `controls` say. They can choose from the first `channels` channels of
+    /// a stream.
+    pub fn with_controls(channels: usize, sample_rate: u32, controls: Arc<Controls>) -> Self {
         let rate = f64::from(sample_rate);
         Self {
             channels,
+            outputs: controls.channels(),
             rate,
-            delay: delay.clamp(0.001, CAPACITY as f64 * 0.75 / rate),
+            delay: usable_delay(&controls, rate),
+            controls,
             samples: vec![0; CAPACITY * channels],
             tags: vec![u32::MAX; CAPACITY * channels],
             live: None,
@@ -154,6 +173,7 @@ impl Player {
                 window_offset: f64::INFINITY,
                 bad_windows: 0,
                 position: None,
+                played_until: 0,
                 integral: 0.0,
                 speed: 1.0,
                 pending_silence: 0,
@@ -230,6 +250,12 @@ impl Player {
         }
         let Some(live) = &mut self.live else { return };
 
+        let delay = usable_delay(&self.controls, self.rate);
+        if delay != self.delay {
+            self.delay = delay;
+            live.bad_windows = 0;
+            live.played_until = live.played_until.max(live.position.take().unwrap_or(0));
+        }
         if now - live.window_start >= WINDOW_SECONDS {
             follow_clock(live, now, self.rate, self.delay, &self.stats);
         }
@@ -238,17 +264,26 @@ impl Player {
             .get_or_insert_with(|| ((now - live.offset - self.delay) * self.rate).round() as i64);
         let mut position = start;
         let mut silent = 0;
-        for frame in out.chunks_exact_mut(self.channels) {
+        // Of channels that the stream does not have, there is nothing to miss.
+        let source_of = |output| self.controls.source_of(output);
+        let source_of = |output| source_of(output).filter(|&source| source < live.channels);
+        for frame in out.chunks_exact_mut(self.outputs) {
             let at = position.rem_euclid(CAPACITY as i64) as usize * self.channels;
             let mut complete = true;
-            for (channel, sample) in frame[..live.channels].iter_mut().enumerate() {
+            for (output, sample) in frame.iter_mut().enumerate() {
+                let Some(channel) = source_of(output) else {
+                    continue;
+                };
                 if self.tags[at + channel] == position as u32 && position >= 0 {
                     *sample = self.samples[at + channel];
                 } else {
                     complete = false;
                 }
             }
-            if !complete && position >= live.end {
+            if position < live.played_until {
+                // Silence sounds better than hearing the same again.
+                frame.fill(0);
+            } else if !complete && position >= live.end {
                 live.pending_silence += 1;
             } else if !complete && position >= 0 {
                 silent += 1;
@@ -260,6 +295,11 @@ impl Player {
         let played = (position.max(0) - start.max(0)) as u64;
         self.stats.played_frames.fetch_add(played, Relaxed);
     }
+}
+
+fn usable_delay(controls: &Controls, rate: f64) -> f64 {
+    let delay = controls.delay().as_secs_f64();
+    delay.clamp(0.001, CAPACITY as f64 * 0.75 / rate)
 }
 
 /// Compares playback with the sender's clock and adjusts the speed.

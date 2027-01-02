@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 use cpal::traits::DeviceTrait;
 use cpal::{FromSample, I24, SizedSample};
 use osa_control::SourceConfig;
-use osa_input::{choose_config, describe, find_device, is_available, listen, meter_rows};
+use osa_input::{choose_config, describe, find_device, inputs, is_available, listen, meter_rows};
 use osa_live::{
     Job, Network, NetworkConfig, Paced, Port, QueueReader, SendStats, Source, Stats, Totals,
-    device_id, load_code, queue, send, session_id,
+    device_id, journal, load_code, queue, send, session_id, stop_requested,
 };
 use osa_protocol::SampleFormat;
 use osa_transport::{DEFAULT_PORT, SEND_PORT, StreamConfig, stay_awake};
@@ -31,6 +31,8 @@ use tones::Tones;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+/// What this is called in reports and logs.
+const PROGRAM: &str = "osa-send";
 /// The only rate the OpenStage Audio driver plays.
 const SAMPLE_RATE: u32 = 48_000;
 /// One millisecond per packet.
@@ -73,7 +75,8 @@ Usage: osa-send [receiver address] [options]
   --seconds <n>       Stop after this long (default: until Ctrl+C)
   --port <n>          UDP port to use when there is no address (default: 47802)
   --no-resend         Do not send lost packets again when the receiver asks
-  --check-options     Only check that these options make sense, and then stop";
+  --check-options     Only check that these options make sense, and then stop
+  --list-devices      Only print the devices that can be captured, as JSON";
 
 #[derive(Debug)]
 struct Options {
@@ -86,6 +89,7 @@ struct Options {
     port: u16,
     resend: bool,
     only_check: bool,
+    only_list: bool,
 }
 
 fn main() -> ExitCode {
@@ -100,7 +104,7 @@ fn main() -> ExitCode {
 fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     let (mut target, mut device, mut host) = (None, None, None);
     let (mut channels, mut seconds, mut port, mut resend) = (None, None, None, true);
-    let mut only_check = false;
+    let (mut only_check, mut only_list) = (false, false);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -112,6 +116,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
             "--port" => port = Some(value()?.parse()?),
             "--no-resend" => resend = false,
             "--check-options" => only_check = true,
+            "--list-devices" => only_list = true,
             _ if arg.starts_with('-') || target.is_some() => {
                 return Err(format!("unexpected {arg:?}\n\n{USAGE}").into());
             }
@@ -139,6 +144,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
         port: port.unwrap_or(SEND_PORT),
         resend,
         only_check,
+        only_list,
     }))
 }
 
@@ -299,6 +305,7 @@ impl Outlet {
                 sample_rate: SAMPLE_RATE,
             };
             return Ok(Self::Managed(Network::start(NetworkConfig {
+                program: PROGRAM,
                 port: options.port,
                 sink: None,
                 source: Some(source),
@@ -333,6 +340,7 @@ impl Outlet {
         };
         let status = network.status();
         match status.explain_listeners().as_slice() {
+            _ if status.is_starting => "Starting".into(),
             _ if !status.has_key => "Nobody can connect yet. Run \"osa pair\" first".into(),
             [] => "Nobody is listening yet. Connect with \"osa connect\"".into(),
             listeners => format!("Going to {}", listeners.join(", ")),
@@ -359,6 +367,10 @@ fn run() -> Result<ExitCode> {
         say!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     };
+    if options.only_list {
+        say!("{}", serde_json::to_string(&inputs())?);
+        return Ok(ExitCode::SUCCESS);
+    }
     if options.only_check {
         // Whether the device is there does not matter, as it may come later.
         return match &options.host {
@@ -396,7 +408,7 @@ impl Progress {
     }
 
     fn quit(&self) -> bool {
-        self.quit.load(Relaxed)
+        self.quit.load(Relaxed) || stop_requested()
     }
 }
 
@@ -438,6 +450,8 @@ fn work(options: &Options, before: f64) -> Result<()> {
         let problem = problem.to_string();
         // Not the same words every two seconds, all night.
         if problem != last_problem {
+            let data = serde_json::json!({"device": options.device});
+            journal::write(journal::Severity::Error, "device-failed", &problem, data);
             warn(format!(
                 "{problem}\nTrying again every {} seconds.",
                 RETRY_AFTER.as_secs()
@@ -482,6 +496,12 @@ fn send_once(options: &Options, outlet: &Outlet, progress: &mut Progress) -> Res
                 open()?
             };
             let channels = capture.channels;
+            if let Outlet::Managed(network) = outlet {
+                network.note("device", capture.name.as_str());
+                let message = format!("Capturing {channels} channels from {}", capture.name);
+                let data = serde_json::json!({"device": capture.name, "channels": channels});
+                journal::write(journal::Severity::Info, "device-opened", message, data);
+            }
             say!(
                 "Sending {channels} channels from {} (Ctrl+C to stop)",
                 capture.name
@@ -490,6 +510,9 @@ fn send_once(options: &Options, outlet: &Outlet, progress: &mut Progress) -> Res
         }
         None => {
             let channels = options.channels.unwrap_or(48);
+            if let Outlet::Managed(network) = outlet {
+                network.note("device", "test tones");
+            }
             say!("Sending {channels} channels of test tones (Ctrl+C to stop)");
             let tones = Tones::new(channels.into());
             (None, Box::new(tones), channels)

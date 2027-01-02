@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 # The same sample types that CPAL uses.
 dasp_sample = "0.11"
 getrandom = "0.4"
@@ -16,6 +17,8 @@ osa-protocol = { path = "../osa-protocol" }
 osa-recorder = { path = "../osa-recorder" }
 osa-transport = { path = "../osa-transport" }
 rtrb = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # `all` is for keeping other programs off our ports.
 socket2 = { version = "0.6", features = ["all"] }
 

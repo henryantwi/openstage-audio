@@ -2,7 +2,7 @@
 
 mod device;
 
-pub use device::{choose_config, describe, find_device, is_available, listen};
+pub use device::{choose_config, describe, find_device, inputs, is_available, listen};
 pub use osa_recorder::Stats;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

@@ -2,7 +2,7 @@
 
 use std::net::SocketAddrV4;
 
-use osa_protocol::{Envelope, Grant, Message, Outcome, SinkStatus, StreamRef};
+use osa_protocol::{Envelope, Grant, Message, Outcome, Patch, SinkStatus, StreamRef};
 
 use crate::call::{Call, Greeting};
 use crate::code::Key;
@@ -36,6 +36,8 @@ pub struct SinkConfig {
     pub channels: u16,
     /// The settings file decides what it plays.
     pub manual: bool,
+    /// The shortest delay that it can have.
+    pub least_delay_ms: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +55,8 @@ pub struct Connection {
     /// Counts the changes that people made.
     pub revision: u32,
     pub wanted: Option<Wanted>,
+    /// Which channels of the source to play.
+    pub patch: Patch,
 }
 
 /// What a destination is doing, for people.

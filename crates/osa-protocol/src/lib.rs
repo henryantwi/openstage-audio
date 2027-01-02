@@ -11,7 +11,8 @@ mod sequence;
 
 pub use announce::{Announcement, MAC_LEN, Mac, Signed};
 pub use control::{
-    Connect, Envelope, Grant, Message, Outcome, Record, SinkRecord, SinkStatus, StreamRef,
+    Connect, Envelope, Grant, Health, Level, LevelsOf, Message, NO_LEVEL, Outcome, Patch, Program,
+    Record, SILENT, Setting, SinkRecord, SinkStatus, StreamRef,
 };
 pub use media::{EncodeError, Header, MediaPacket, ParseError, SampleFormat, mark_resent};
 pub use resend::{ResendRequest, SequenceRange};
@@ -29,6 +30,13 @@ pub const MAX_NAME_LEN: usize = 63;
 /// Names are shown to people, so they must not hide any commands for a terminal.
 pub fn name_is_valid(name: &str) -> bool {
     name.len() <= MAX_NAME_LEN && !name.chars().any(char::is_control)
+}
+
+/// The longest name of a channel, in bytes.
+pub const MAX_LABEL_LEN: usize = 31;
+
+pub fn label_is_valid(label: &str) -> bool {
+    label.len() <= MAX_LABEL_LEN && name_is_valid(label)
 }
 
 /// What a received packet claims to be. Everything else about it is unchecked.

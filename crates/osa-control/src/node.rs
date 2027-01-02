@@ -3,14 +3,15 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use osa_protocol::{
-    Announcement, Connect, Message, Outcome, Record, SinkRecord, SinkStatus, StreamRef,
+    Announcement, Connect, Health, Level, LevelsOf, Message, NO_LEVEL, Outcome, Program, Record,
+    SILENT, Setting, SinkRecord, SinkStatus, StreamRef,
 };
 
 use crate::call::{Answerer, LinkId};
 use crate::peers::{Adapter, Peers};
 use crate::sink::{Connection, Context, Sink, SinkConfig, SinkView, Wanted};
 use crate::source::{Source, SourceConfig};
-use crate::{Action, Gate, KeyState, Random};
+use crate::{Action, Gate, KeyState, Random, Save};
 
 /// Windows lets answers to a broadcast in for 3 to 4 seconds. Announcing more often
 /// than that keeps the door open for other programs' announcements.
@@ -20,6 +21,16 @@ const FIRST_ANNOUNCEMENTS: [f64; 2] = [0.25, 0.75];
 const ANNOUNCE_GAP: f64 = 0.5;
 /// Windows lets a program's packets in for 60 seconds after we sent it one.
 const KNOCK_EVERY: f64 = 10.0;
+/// How long a peak level is shown.
+const LEVEL_SECONDS: f64 = 1.0;
+/// The most levels that fit in a State with everything else.
+const MAX_LEVELS: usize = 256;
+/// The most channels of a destination that can be patched.
+pub const MAX_PATCH: usize = 128;
+/// The most bytes of names in one packet.
+const LABEL_BYTES: usize = 1000;
+/// The delays that a destination can have, in milliseconds.
+pub const DELAYS_MS: std::ops::RangeInclusive<u16> = 5..=500;
 
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
@@ -42,12 +53,42 @@ pub struct NodeStatus {
     /// What the computer that `sink` wants to hear is called now.
     pub source_name: Option<String>,
     pub has_key: bool,
+    /// It has not looked yet whether there is a key.
+    pub is_starting: bool,
 }
 
 struct Pending {
     link: LinkId,
     request: u32,
-    connection: Connection,
+    id: u64,
+    what: Save,
+}
+
+/// Peak levels that fade after a while.
+#[derive(Default)]
+struct Peaks(Vec<(Level, f64)>);
+
+impl Peaks {
+    fn note(&mut self, levels: &[Level], now: f64) {
+        self.0.resize(levels.len().min(MAX_LEVELS), (NO_LEVEL, now));
+        for ((peak, since), &level) in self.0.iter_mut().zip(levels) {
+            // A lower number is louder.
+            if level <= *peak || now - *since > LEVEL_SECONDS {
+                (*peak, *since) = (level, now);
+            }
+        }
+    }
+
+    fn levels(&self, now: f64) -> Vec<Level> {
+        let fresh = |&(level, since): &(Level, f64)| {
+            if now - since > 2.0 * LEVEL_SECONDS {
+                NO_LEVEL
+            } else {
+                level
+            }
+        };
+        self.0.iter().map(fresh).collect()
+    }
 }
 
 pub struct Node {
@@ -64,6 +105,13 @@ pub struct Node {
     unreadable: bool,
     source: Option<Source>,
     pending: Option<Pending>,
+    saves: u64,
+    /// What people call the channels of the source.
+    labels: Vec<String>,
+    labels_revision: u32,
+    source_peaks: Peaks,
+    sink_peaks: Peaks,
+    health: Health,
     audio_arrives: bool,
     revision: u32,
     last_view: Option<(SinkView, usize)>,
@@ -88,6 +136,12 @@ impl Node {
             peers: Peers::default(),
             unreadable: false,
             pending: None,
+            saves: 0,
+            labels: Vec::new(),
+            labels_revision: 0,
+            source_peaks: Peaks::default(),
+            sink_peaks: Peaks::default(),
+            health: Health::default(),
             audio_arrives: false,
             revision: 0,
             last_view: None,
@@ -104,6 +158,32 @@ impl Node {
             self.name = name;
         }
         self.locked = locked;
+    }
+
+    /// What people call the channels of the source.
+    pub fn set_labels(&mut self, labels: Vec<String>) {
+        if labels != self.labels {
+            self.labels = labels;
+            self.labels_revision = self.labels_revision.wrapping_add(1);
+        }
+    }
+
+    /// The latest peak levels of the source's and the destination's channels.
+    pub fn note_levels(&mut self, source: &[Level], sink: &[Level], now: f64) {
+        self.source_peaks.note(source, now);
+        self.sink_peaks.note(sink, now);
+    }
+
+    /// How well audio arrives.
+    pub fn set_health(&mut self, health: Health) {
+        self.health = health;
+    }
+
+    fn save(&mut self, what: Save, out: &mut Vec<Action>) -> u64 {
+        self.saves += 1;
+        let id = self.saves;
+        out.push(Action::Save { id, what });
+        id
     }
 
     pub fn set_key(&mut self, key: KeyState, out: &mut Vec<Action>) {
@@ -258,14 +338,17 @@ impl Node {
                     && self.pending.is_none()
                     && let Some(sink) = &self.sink
                 {
-                    out.push(Action::Save(sink.connection.clone()));
+                    let what = Save::Connection(sink.connection.clone());
+                    self.save(what, out);
                 }
             }
-            Message::State { .. } => {}
+            Message::State { .. } | Message::Labels { .. } => {}
             Message::Lease { .. }
             | Message::Release { .. }
             | Message::GetState
-            | Message::Connect(_) => {
+            | Message::GetLabels { .. }
+            | Message::Connect(_)
+            | Message::Set(_) => {
                 if let Some(link) = self.answerer.accept(&envelope, from, now) {
                     self.answer(link, envelope.counter, message, from, now, out);
                 }
@@ -361,20 +444,122 @@ impl Node {
                 }
             }
             Message::GetState => self.reply_state(link, request, Outcome::Ok, now, out),
-            Message::Connect(connect) => match self.check_connect(&connect) {
-                Ok(connection) if self.pending.is_none() => {
-                    out.push(Action::Save(connection.clone()));
-                    self.pending = Some(Pending {
-                        link,
-                        request,
-                        connection,
-                    });
+            Message::Connect(connect) => {
+                let change = self.check_connect(&connect).map(Save::Connection);
+                self.change(link, request, change, now, out);
+            }
+            Message::Set(setting) => {
+                let change = self.check_setting(setting);
+                self.change(link, request, change, now, out);
+            }
+            Message::GetLabels { stream_id, first } => {
+                let source = self.source.as_ref();
+                let ours = source.is_some_and(|source| source.config.stream_id == stream_id);
+                let mut labels = Vec::new();
+                let mut room = LABEL_BYTES;
+                for label in self.labels.iter().skip(first.into()).take_while(|_| ours) {
+                    let Some(left) = room.checked_sub(1 + label.len()) else {
+                        break;
+                    };
+                    room = left;
+                    labels.push(label.clone());
                 }
-                // Another change is being saved. The sender asks again.
-                Ok(_) => {}
-                Err(outcome) => self.reply_state(link, request, outcome, now, out),
-            },
+                let answer = Message::Labels {
+                    request,
+                    stream_id,
+                    revision: self.labels_revision,
+                    first,
+                    labels,
+                };
+                self.reply(link, &answer, out);
+            }
             _ => {}
+        }
+    }
+
+    /// Saves a change before it takes effect, or answers right away if there is none.
+    fn change(
+        &mut self,
+        link: LinkId,
+        request: u32,
+        change: Result<Save, Outcome>,
+        now: f64,
+        out: &mut Vec<Action>,
+    ) {
+        match change {
+            Ok(what) if self.pending.is_none() => {
+                let id = self.save(what.clone(), out);
+                self.pending = Some(Pending {
+                    link,
+                    request,
+                    id,
+                    what,
+                });
+            }
+            // Another change is being saved. The sender asks again.
+            Ok(_) => {}
+            Err(outcome) => self.reply_state(link, request, outcome, now, out),
+        }
+    }
+
+    /// Returns what to save, or what to answer right away.
+    fn check_setting(&self, setting: Setting) -> Result<Save, Outcome> {
+        if self.locked && !matches!(setting, Setting::Locked(_)) {
+            return Err(Outcome::Locked);
+        }
+        match setting {
+            Setting::Name(name) if name.is_empty() || name.contains(['/', '#']) => {
+                Err(Outcome::Unsupported)
+            }
+            Setting::Name(name) if name == self.name => Err(Outcome::Ok),
+            Setting::Name(name) => Ok(Save::Computer {
+                name,
+                locked: self.locked,
+            }),
+            Setting::Locked(locked) if locked == self.locked => Err(Outcome::Ok),
+            Setting::Locked(locked) => Ok(Save::Computer {
+                name: self.name.clone(),
+                locked,
+            }),
+            Setting::Delay { sink_id, delay_ms } => match &self.sink {
+                Some(sink) if sink.config.sink_id == sink_id => {
+                    let least = sink.config.least_delay_ms;
+                    if !self.health.adjustable || !DELAYS_MS.contains(&delay_ms) || delay_ms < least
+                    {
+                        Err(Outcome::Unsupported)
+                    } else if self.health.delay_ms == delay_ms {
+                        Err(Outcome::Ok)
+                    } else {
+                        Ok(Save::Delay(delay_ms))
+                    }
+                }
+                _ => Err(Outcome::Unknown),
+            },
+            Setting::Labels {
+                stream_id,
+                first,
+                labels: new,
+            } => {
+                let source = self.source.as_ref();
+                if source.is_none_or(|source| source.config.stream_id != stream_id) {
+                    return Err(Outcome::Unknown);
+                }
+                let (first, end) = (usize::from(first), usize::from(first) + new.len());
+                if end > usize::from(osa_protocol::MAX_CHANNELS) {
+                    return Err(Outcome::Unsupported);
+                }
+                let mut labels = self.labels.clone();
+                labels.resize(labels.len().max(end), String::new());
+                labels[first..end].clone_from_slice(&new);
+                while labels.last().is_some_and(String::is_empty) {
+                    labels.pop();
+                }
+                if labels == self.labels {
+                    Err(Outcome::Ok)
+                } else {
+                    Ok(Save::Labels(labels))
+                }
+            }
         }
     }
 
@@ -394,41 +579,56 @@ impl Node {
             return Err(Outcome::Unknown);
         };
         let wanted = sink.connection.wanted.as_ref();
+        let patch = tidy_patch(&connect.patch, sink.config.channels);
         if sink.config.sink_id != connect.sink_id {
             Err(Outcome::Unknown)
         } else if sink.config.manual {
             Err(Outcome::Manual)
-        } else if connect.patched || self.is_own_stream(connect.source) {
+        } else if connect.patch.len() > MAX_PATCH || self.is_own_stream(connect.source) {
             Err(Outcome::Unsupported)
-        } else if wanted.map(|wanted| wanted.stream) == connect.source && !self.unreadable {
+        } else if wanted.map(|wanted| wanted.stream) == connect.source
+            && sink.connection.patch == patch
+            && !self.unreadable
+        {
             Err(Outcome::Ok) // already so, perhaps because our answer was lost
         } else if self.locked {
             Err(Outcome::Locked)
         } else if sink.connection.revision != connect.expected_revision {
             Err(Outcome::Changed)
         } else {
+            let same = wanted.filter(|wanted| Some(wanted.stream) == connect.source);
+            let address = same.and_then(|wanted| wanted.address);
             let wanted = connect.source.map(|stream| Wanted {
                 stream,
                 name: connect.name.clone(),
-                address: None,
+                address,
             });
             Ok(Connection {
                 revision: sink.connection.revision.wrapping_add(1),
                 wanted,
+                patch,
             })
         }
     }
 
-    /// A connection was written to disk, or could not be.
-    pub fn saved(&mut self, revision: u32, ok: bool, now: f64, out: &mut Vec<Action>) {
-        let is_it = |pending: &mut Pending| pending.connection.revision == revision;
+    /// Something was written to disk, or could not be.
+    pub fn saved(&mut self, id: u64, ok: bool, now: f64, out: &mut Vec<Action>) {
+        let is_it = |pending: &mut Pending| pending.id == id;
         let Some(pending) = self.pending.take_if(is_it) else {
             return;
         };
-        if ok {
-            self.unreadable = false;
-            let connection = pending.connection;
-            self.with_sink(now, out, |sink, context| sink.connect(connection, context));
+        match pending.what {
+            _ if !ok => {}
+            Save::Connection(connection) => {
+                self.unreadable = false;
+                self.with_sink(now, out, |sink, context| sink.connect(connection, context));
+            }
+            Save::Computer { name, locked } => {
+                self.set_computer(name, locked);
+                self.announce_soon(now);
+            }
+            Save::Delay(delay_ms) => self.health.delay_ms = delay_ms,
+            Save::Labels(labels) => self.set_labels(labels),
         }
         let outcome = if ok { Outcome::Ok } else { Outcome::NotSaved };
         self.reply_state(pending.link, pending.request, outcome, now, out);
@@ -450,7 +650,12 @@ impl Node {
         now: f64,
         out: &mut Vec<Action>,
     ) {
-        let mut records = vec![Record::Name(self.name.clone())];
+        let program = Record::Program(Program {
+            version: version(),
+            locked: self.locked,
+            labels_revision: self.labels_revision,
+        });
+        let mut records = vec![Record::Name(self.name.clone()), program];
         if let Some(source) = &self.source {
             records.push(Record::Source {
                 stream_id: source.config.stream_id,
@@ -464,6 +669,10 @@ impl Node {
                 sink_id: lease.sink_id,
                 device_id: lease.device_id,
             }));
+            records.push(Record::Levels {
+                of: LevelsOf::Stream(source.config.stream_id),
+                levels: self.source_peaks.levels(now),
+            });
         }
         if let Some(sink) = &self.sink {
             let view = self.sink_view(sink, now);
@@ -477,6 +686,19 @@ impl Node {
                 revision: sink.connection.revision,
                 wanted: wanted.as_ref().map(|wanted| wanted.stream),
                 wanted_name: wanted.map(|wanted| wanted.name).unwrap_or_default(),
+            }));
+            let sink_id = sink.config.sink_id;
+            records.push(Record::Patch {
+                sink_id,
+                patch: sink.connection.patch.clone(),
+            });
+            records.push(Record::Levels {
+                of: LevelsOf::Sink(sink_id),
+                levels: self.sink_peaks.levels(now),
+            });
+            records.push(Record::Health(Health {
+                sink_id,
+                ..self.health
             }));
         }
         let message = Message::State {
@@ -494,6 +716,32 @@ impl Node {
             view.status = SinkStatus::Unreadable;
         }
         view
+    }
+
+    /// Which channels of the source the destination plays.
+    pub fn patch(&self) -> &[u16] {
+        let sink = self.sink.as_ref();
+        sink.map_or(&[], |sink| &sink.connection.patch)
+    }
+
+    pub fn health(&self) -> &Health {
+        &self.health
+    }
+
+    /// How many channels the source has now, and whether it runs.
+    pub fn source(&self) -> Option<(u16, u16, bool)> {
+        let source = self.source.as_ref()?;
+        let config = &source.config;
+        Some((config.stream_id, config.channels, source.session_id != 0))
+    }
+
+    /// The latest peak levels of the source and the destination.
+    pub fn levels(&self, now: f64) -> (Vec<Level>, Vec<Level>) {
+        (self.source_peaks.levels(now), self.sink_peaks.levels(now))
+    }
+
+    pub fn labels(&self) -> &[String] {
+        &self.labels
     }
 
     /// Audio from the source arrives, but it belongs to an unknown session.
@@ -604,6 +852,27 @@ impl Node {
             sink,
             listeners: listeners.unwrap_or_default(),
             has_key: self.key.key().is_some(),
+            is_starting: matches!(self.key, KeyState::Unknown),
         }
     }
+}
+
+/// Writes the same patch always in the same way, so that patches can be compared.
+pub fn tidy_patch(patch: &[u16], channels: u16) -> Vec<u16> {
+    let mut patch = patch.to_vec();
+    let straight = |(channel, &source): (usize, &u16)| channel == usize::from(source);
+    if patch.len() >= channels.into() {
+        patch.truncate(channels.into());
+        if patch.iter().enumerate().all(straight) {
+            return Vec::new();
+        }
+    } else if !patch.is_empty() {
+        patch.resize(channels.into(), SILENT);
+    }
+    patch
+}
+
+fn version() -> [u16; 3] {
+    let mut parts = env!("CARGO_PKG_VERSION").split('.');
+    [(); 3].map(|()| parts.next().and_then(|part| part.parse().ok()).unwrap_or(0))
 }

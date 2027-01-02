@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use osa_control::{Connection, Order, SourceConfig, SystemCode, Wanted};
 use osa_live::*;
-use osa_protocol::{Connect, Outcome, SampleFormat, SinkStatus, StreamRef};
+use osa_protocol::{Connect, Message, Outcome, SampleFormat, SinkStatus, StreamRef};
 use osa_transport::StreamConfig;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -52,8 +52,11 @@ fn sink(port: u16) -> Network {
         sink_id: SINK,
         channels: 2,
         from: None,
+        adjustable: false,
+        least_delay_ms: 5,
     });
     Network::start(NetworkConfig {
+        program: "test",
         port,
         sink,
         source: None,
@@ -93,6 +96,7 @@ impl Sender {
             sample_rate: 48_000,
         });
         let network = Network::start(NetworkConfig {
+            program: "test",
             port: 0,
             sink: None,
             source,
@@ -165,6 +169,7 @@ fn want(stream_id: u16) {
             name: "here".into(),
             address: None,
         }),
+        patch: Vec::new(),
     };
     save_connection(SINK, &connection).unwrap();
 }
@@ -224,7 +229,7 @@ fn instructions_arrive_and_are_saved() {
     let order = |source: Option<u16>, expected_revision| Order {
         device_id: device_id().unwrap(),
         port,
-        connect: Connect {
+        message: Message::Connect(Connect {
             sink_id: SINK,
             expected_revision,
             source: source.map(|stream_id| StreamRef {
@@ -232,8 +237,8 @@ fn instructions_arrive_and_are_saved() {
                 stream_id,
             }),
             name: "Stage".into(),
-            patched: false,
-        },
+            patch: Vec::new(),
+        }),
     };
     desk.controller.give(order(Some(0), 0), desk.now());
     assert!(desk.run(LONG, |c| c.outcome().is_some()));
@@ -374,6 +379,7 @@ fn only_one_program_gets_a_port() {
     let first = sink(0);
     let port = first.port().number();
     let config = || NetworkConfig {
+        program: "test",
         port,
         sink: None,
         source: None,

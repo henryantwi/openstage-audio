@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use osa_live::{Feed, ListenConfig, Network, NetworkConfig, QueueWriter, SinkSetup};
+use osa_live::{Feed, ListenConfig, Network, NetworkConfig, QueueWriter, SinkSetup, journal};
 use osa_test_signal::tone;
 use osa_transport::prioritise_thread;
 use windows_sys::Win32::Media::timeGetTime;
@@ -23,6 +23,8 @@ use crate::settings::write_status;
 use crate::status::Reporter;
 
 pub const INPUTS: usize = 48;
+/// What the driver is called in reports and logs.
+const PROGRAM: &str = "driver";
 /// Tells the inputs from the other destinations of this computer.
 const SINK_ID: u16 = 0;
 /// The DAW's stereo mix.
@@ -100,12 +102,15 @@ struct Ends {
 fn link(settings: &Settings, buffer_frames: usize) -> Result<(Links, Ends), String> {
     let receives = settings.source == Source::Network;
     let network = Network::start(NetworkConfig {
+        program: PROGRAM,
         // Test tones need no port that others know.
         port: if receives { settings.port } else { 0 },
         sink: receives.then_some(SinkSetup {
             sink_id: SINK_ID,
             channels: INPUTS as u16,
             from: settings.from,
+            adjustable: true,
+            least_delay_ms: 5,
         }),
         source: Some(mix::describe()),
     })?;
@@ -121,6 +126,8 @@ fn link(settings: &Settings, buffer_frames: usize) -> Result<(Links, Ends), Stri
     };
     let listening = receives.then(|| network.port().listen(config));
     let (feed, received) = listening.unzip();
+    network.note("buffer_frames", buffer_frames);
+    network.note("test_tones", !receives);
     let (sender, mix) = MixSender::start(&network)?;
     let reporter = Reporter::start(*settings, received, &sender, network.watcher())?;
     let links = Links {
@@ -182,8 +189,12 @@ impl Engine {
             0 => PREFERRED_BUFFER as u32,
             frames => frames as u32,
         };
+        // It can have changed since the device was opened.
+        let running = state.running.as_ref();
+        let delay = running.and_then(|running| running.links.network.port().delay());
+        let delay = delay.map_or(state.settings.delay_ms, |delay| delay.as_millis() as u32);
         let delay = match state.settings.source {
-            Source::Network => state.settings.delay_ms * SAMPLE_RATE / 1000,
+            Source::Network => delay * SAMPLE_RATE / 1000,
             Source::Tones => 0,
         };
         ((frames + delay) as i32, frames as i32 * 2)
@@ -199,6 +210,14 @@ impl Engine {
         write_status(&format!(
             "OpenStage Audio could not start\r\n\r\n{problem}\r\n"
         ));
+        journal::open(PROGRAM);
+        let message = format!("The audio device could not start: {problem}");
+        journal::write(
+            journal::Severity::Error,
+            "device-failed",
+            message,
+            ().into(),
+        );
         state.problem = Some(problem);
         ASE_HW_MALFUNCTION
     }

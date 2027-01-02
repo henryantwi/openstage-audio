@@ -1,6 +1,6 @@
 //! The ASIO driver's settings file, which people edit by hand.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -8,7 +8,8 @@ use osa_transport::{DEFAULT_PORT, MIX_PORT};
 
 /// What a new settings file says.
 pub const TEMPLATE: &str = "\
-# OpenStage Audio settings. Save this file, then reopen the audio device in your DAW.
+# OpenStage Audio settings. OSA Virtual Soundcard changes them for you.
+# After changing anything but delay_ms, reopen the audio device in your DAW.
 # status.txt, in the same folder, shows how playback is going.
 
 # What to play: \"network\" for received audio, or \"tones\" for test tones.
@@ -117,6 +118,117 @@ impl Settings {
     }
 }
 
+/// Changes some lines of the settings file, and leaves everything else in it alone. None
+/// turns a setting off.
+pub fn change(changes: &[(&str, Option<String>)]) -> io::Result<()> {
+    let path = path().ok_or(ErrorKind::NotFound)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => TEMPLATE.to_owned(),
+        Err(err) => return Err(err),
+    };
+    let text = changes
+        .iter()
+        .fold(text, |text, (name, value)| replace(&text, name, value));
+    crate::store::write(&path, text.as_bytes())
+}
+
+/// Puts a value in the line that has one, or else in one that was turned off, or else at
+/// the end.
+fn replace(text: &str, name: &str, value: &Option<String>) -> String {
+    let is_it = |line: &str| {
+        line.trim_start_matches('\u{feff}')
+            .split_once('=')
+            .is_some_and(|(found, _)| found.trim() == name)
+    };
+    let was_off = |line: &str| line.strip_prefix('#').is_some_and(is_it);
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let place = lines.iter().position(|line| is_it(line));
+    let free = lines.iter().position(|line| was_off(line));
+    match (value, place.or(free)) {
+        (Some(value), Some(index)) => lines[index] = format!("{name} = {value}"),
+        (Some(value), None) => lines.push(format!("{name} = {value}")),
+        (None, _) => {
+            if let Some(index) = place {
+                lines[index] = format!("# {}", lines[index]);
+            }
+        }
+    }
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    lines.join(end) + end
+}
+
+/// The settings of osa-listen, which plays a mix.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Speakers {
+    pub delay_ms: u16,
+    /// Where to play, or the system's default output.
+    pub device: Option<String>,
+}
+
+impl Speakers {
+    pub const LEAST_DELAY_MS: u16 = 20;
+
+    fn path() -> io::Result<PathBuf> {
+        Ok(crate::folder()?.join("speakers.txt"))
+    }
+
+    pub fn load() -> Self {
+        let text = Self::path().and_then(std::fs::read_to_string);
+        Self::parse(&text.unwrap_or_default())
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut speakers = Self {
+            delay_ms: 200,
+            device: None,
+        };
+        for (name, value) in crate::store::lines(text) {
+            match name {
+                "delay_ms" => {
+                    let delay = value.parse().ok();
+                    let delay = delay.filter(|ms| (Self::LEAST_DELAY_MS..=500).contains(ms));
+                    speakers.delay_ms = delay.unwrap_or(speakers.delay_ms);
+                }
+                "device" if !value.is_empty() => speakers.device = Some(value.to_owned()),
+                _ => {}
+            }
+        }
+        speakers
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let mut text = format!(
+            "# How osa-listen plays. The program OSA Controller changes this.\n\
+             delay_ms = {}\n",
+            self.delay_ms
+        );
+        if let Some(device) = &self.device {
+            text += &format!("device = {device}\n");
+        }
+        crate::store::write(&Self::path()?, text.as_bytes())
+    }
+}
+
+/// How long a destination of this computer holds audio, in milliseconds.
+pub(crate) fn delay_of(sink_id: u16) -> Option<u16> {
+    match sink_id {
+        0 => Some(Settings::load().ok()?.delay_ms as u16),
+        _ => Some(Speakers::load().delay_ms),
+    }
+}
+
+pub(crate) fn save_delay(sink_id: u16, delay_ms: u16) -> io::Result<()> {
+    match sink_id {
+        0 => change(&[("delay_ms", Some(delay_ms.to_string()))]),
+        _ => Speakers {
+            delay_ms,
+            ..Speakers::load()
+        }
+        .save(),
+    }
+}
+
 pub fn path() -> Option<PathBuf> {
     Some(crate::folder().ok()?.join("settings.txt"))
 }
@@ -128,6 +240,30 @@ mod tests {
     #[test]
     fn the_template_describes_the_defaults() {
         assert_eq!(Settings::parse(TEMPLATE), Ok(Settings::default()));
+    }
+
+    #[test]
+    fn changes_leave_the_rest_alone() {
+        let text = TEMPLATE.replace('\n', "\r\n");
+        let text = replace(&text, "delay_ms", &Some("35".into()));
+        let text = replace(&text, "from", &Some("10.0.0.2".into()));
+        let settings = Settings::parse(&text).unwrap();
+        assert_eq!(settings.delay_ms, 35);
+        assert_eq!(settings.from, "10.0.0.2".parse().ok());
+        assert_eq!(text.lines().count(), TEMPLATE.lines().count());
+        assert_eq!(text.matches("\r\n").count(), text.matches('\n').count());
+        let text = replace(&text, "from", &None);
+        assert_eq!(Settings::parse(&text).unwrap().from, None);
+        assert!(text.contains("# from = 10.0.0.2"));
+        assert_eq!(
+            replace("port = 1", "delay_ms", &Some("9".into())),
+            "port = 1\ndelay_ms = 9\n"
+        );
+        assert_eq!(Speakers::parse("delay_ms = 3\ndevice = USB").delay_ms, 200);
+        assert_eq!(
+            Speakers::parse("device = USB").device.as_deref(),
+            Some("USB")
+        );
     }
 
     #[test]

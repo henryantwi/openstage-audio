@@ -4,6 +4,7 @@
 //! tested without a network.
 
 mod assembler;
+mod controls;
 mod packetizer;
 mod player;
 mod priority;
@@ -13,6 +14,7 @@ mod resender;
 mod sender;
 
 pub use assembler::{Assembler, Audio};
+pub use controls::{Controls, Levels};
 pub use packetizer::{Packetizer, StreamConfig};
 pub use player::{Player, PlayerStats};
 pub use priority::{prioritise_thread, stay_awake};

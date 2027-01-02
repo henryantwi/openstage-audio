@@ -37,32 +37,37 @@ Usage: osa-listen [options]
   --device <name>   Where to play, by any part of its name
                     (default: the system's default output)
   --delay <ms>      How long to hold audio before playing it, 20 to 500.
-                    Raise it if there are gaps (default: 200)
+                    Raise it if there are gaps. Without this, it is 200 until
+                    somebody changes it in OSA Controller
   --from <address>  Only play audio from this address, and ignore \"osa connect\".
                     For networks where the computers cannot find each other
   --port <n>        UDP port to listen on (default: 47801)
   --seconds <n>     Stop after this long (default: until the window is closed)
-  --check-options   Only check that these options make sense, and then stop";
+  --check-options   Only check that these options make sense, and then stop
+  --list-devices    Only print the devices that can play, as JSON";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     device: Option<String>,
-    delay: Duration,
+    /// Instead of the saved one, which can also be changed from elsewhere.
+    delay: Option<Duration>,
     from: Option<IpAddr>,
     port: u16,
     seconds: Option<f64>,
     only_check: bool,
+    only_list: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             device: None,
-            delay: Duration::from_millis(200),
+            delay: None,
             from: None,
             port: MIX_PORT,
             seconds: None,
             only_check: false,
+            only_list: false,
         }
     }
 }
@@ -95,7 +100,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
             "--delay" => {
                 let delay = value()?.parse().ok().filter(|ms| (20..=500).contains(ms));
                 let delay = delay.ok_or("--delay must be from 20 to 500")?;
-                options.delay = Duration::from_millis(delay);
+                options.delay = Some(Duration::from_millis(delay));
             }
             "--from" => options.from = Some(value()?.parse()?),
             "--port" => options.port = value()?.parse()?,
@@ -104,6 +109,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
                 options.seconds = Some(seconds.ok_or("--seconds must be above zero")?);
             }
             "--check-options" => options.only_check = true,
+            "--list-devices" => options.only_list = true,
             _ => return Err(format!("unknown option {arg}\n\n{USAGE}").into()),
         }
     }
@@ -114,6 +120,10 @@ fn main() -> ExitCode {
     let arguments = || std::env::args().skip(1);
     let options = match parse_options(arguments()) {
         Ok(Some(options)) if options.only_check => return ExitCode::SUCCESS,
+        Ok(Some(options)) if options.only_list => {
+            println!("{}", session::outputs());
+            return ExitCode::SUCCESS;
+        }
         Ok(Some(options)) => options,
         Ok(None) => {
             tell(USAGE);
@@ -137,7 +147,8 @@ fn main() -> ExitCode {
             let started = Instant::now();
             let ended = || {
                 let enough = |limit| started.elapsed().as_secs_f64() > limit;
-                shared.quit.load(Relaxed) || options.seconds.is_some_and(enough)
+                let asked = shared.quit.load(Relaxed) || osa_live::stop_requested();
+                asked || options.seconds.is_some_and(enough)
             };
             session::play(&options, &shared, &ended);
             shared.quit.store(true, Relaxed);
@@ -196,7 +207,7 @@ mod tests {
         let args = ["--device", "usb", "--delay", "50", "--from", "10.0.0.1"];
         let options = parse(&args).unwrap().unwrap();
         assert_eq!(options.device.as_deref(), Some("usb"));
-        assert_eq!(options.delay, Duration::from_millis(50));
+        assert_eq!(options.delay, Some(Duration::from_millis(50)));
         assert_eq!(options.from, "10.0.0.1".parse().ok());
     }
 

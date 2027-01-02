@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, ErrorKind, StreamConfig};
+use osa_live::settings::Speakers;
 use osa_live::{
-    Computer, ListenConfig, Network, NetworkConfig, ReceiveStats, SinkSetup, decibels,
+    Computer, ListenConfig, Network, NetworkConfig, ReceiveStats, SinkSetup, decibels, journal,
     local_address,
 };
 
@@ -33,11 +34,14 @@ const SINK_ID: u16 = 1;
 /// Plays until `ended` says so. Problems are shown, and then it tries again.
 pub fn play(options: &Options, shared: &Shared, ended: &impl Fn() -> bool) {
     let config = || NetworkConfig {
+        program: "osa-listen",
         port: options.port,
         sink: Some(SinkSetup {
             sink_id: SINK_ID,
             channels: CHANNELS as u16,
             from: options.from,
+            adjustable: options.delay.is_none(),
+            least_delay_ms: Speakers::LEAST_DELAY_MS,
         }),
         source: None,
     };
@@ -46,9 +50,11 @@ pub fn play(options: &Options, shared: &Shared, ended: &impl Fn() -> bool) {
     let Some(network) = keep_trying(shared, ended, start) else {
         return;
     };
-    keep_trying(shared, ended, || {
+    // Again if somebody chose another device.
+    while keep_trying(shared, ended, || {
         play_once(options, shared, &network, ended)
-    });
+    }) == Some(true)
+    {}
 }
 
 /// Returns None if it ended before it worked.
@@ -57,12 +63,20 @@ fn keep_trying<T>(
     ended: &impl Fn() -> bool,
     work: impl Fn() -> Result<T>,
 ) -> Option<T> {
+    let mut last_problem = String::new();
     while !ended() {
         let problem = match work() {
             Ok(result) => return Some(result),
             Err(problem) => problem,
         };
         println!("{problem}");
+        // Not the same words every two seconds, all night.
+        let problem = problem.to_string();
+        if problem != last_problem {
+            let data = ().into();
+            journal::write(journal::Severity::Error, "device-failed", &problem, data);
+            last_problem.clone_from(&problem);
+        }
         shared.show(format!("{problem}\n\nTrying again every few seconds."));
         let failed = Instant::now();
         while failed.elapsed() < RETRY_AFTER && !ended() {
@@ -70,6 +84,20 @@ fn keep_trying<T>(
         }
     }
     None
+}
+
+/// Everything that can play, as JSON.
+pub fn outputs() -> serde_json::Value {
+    let host = cpal::default_host();
+    let system = host.id().name();
+    let devices = host.output_devices().into_iter().flatten();
+    let show = |device: Device| {
+        let configs = device.supported_output_configs().ok()?;
+        let channels = configs.map(|config| config.channels()).max()?;
+        let name = device.description().ok()?.name().to_owned();
+        Some(serde_json::json!({"name": name, "system": system, "channels": channels}))
+    };
+    devices.filter_map(show).collect()
 }
 
 fn find_device(name: Option<&str>) -> Result<Device> {
@@ -90,13 +118,17 @@ fn find_device(name: Option<&str>) -> Result<Device> {
     Err(format!("No output has \"{wanted}\" in its name. Outputs found:\n{names}").into())
 }
 
+/// Returns whether another device is wanted now.
 fn play_once(
     options: &Options,
     shared: &Shared,
     network: &Network,
     ended: &impl Fn() -> bool,
-) -> Result<()> {
-    let device = find_device(options.device.as_deref())?;
+) -> Result<bool> {
+    let saved = Speakers::load();
+    // A device that was given when starting this goes first.
+    let wanted = |saved: &Speakers| options.device.clone().or(saved.device.clone());
+    let device = find_device(wanted(&saved).as_deref())?;
     let name = device.description()?.name().to_owned();
 
     let meter = Arc::new(Meter::default());
@@ -105,7 +137,9 @@ fn play_once(
     let (feed, stats) = network.port().listen(ListenConfig {
         channels: CHANNELS,
         sample_rate: SAMPLE_RATE,
-        delay: options.delay,
+        delay: options
+            .delay
+            .unwrap_or(Duration::from_millis(saved.delay_ms.into())),
         block: BLOCK,
     });
     let mut output = Output::new(feed, Arc::clone(&meter));
@@ -129,12 +163,20 @@ fn play_once(
         Some(Duration::from_secs(10)),
     )?;
     stream.play()?;
+    network.note("device", name.as_str());
+    journal::write(
+        journal::Severity::Info,
+        "device-opened",
+        format!("Playing on {name}"),
+        ().into(),
+    );
     println!("Listening on UDP port {}, playing on {name}", options.port);
 
     let (mut buffers, mut last_buffer) = (0, Instant::now());
+    let mut looked = Instant::now();
     let result = loop {
         if ended() {
-            break Ok(());
+            break Ok(false);
         }
         std::thread::sleep(LOOK_EVERY);
         if let Some(err) = fatal.get() {
@@ -145,6 +187,12 @@ fn play_once(
             (buffers, last_buffer) = (now, Instant::now());
         } else if last_buffer.elapsed() > CARD_TIMEOUT {
             break Err(format!("The sound output \"{name}\" stopped.").into());
+        }
+        if looked.elapsed() > Duration::from_secs(1) {
+            looked = Instant::now();
+            if wanted(&Speakers::load()) != wanted(&saved) {
+                break Ok(true);
+            }
         }
         let levels = meter.take_peaks();
         shared.show(describe(options, network, &stats, levels, &name));

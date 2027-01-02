@@ -8,11 +8,12 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 osa-control = { path = "../../crates/osa-control" }
+osa-desk = { path = "../../crates/osa-desk" }
 osa-live = { path = "../../crates/osa-live" }
 osa-protocol = { path = "../../crates/osa-protocol" }
 osa-transport = { path = "../../crates/osa-transport" }
-
-[target.'cfg(windows)'.dependencies]
-winreg = "0.55"
+serde = "1.0.230"
+serde_json = "1.0.158"
 

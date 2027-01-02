@@ -20,6 +20,32 @@ pub fn is_available(host: &str) -> bool {
         .any(|name| name.eq_ignore_ascii_case(host))
 }
 
+/// Everything that can be captured, as JSON. Opens each ASIO driver for a moment.
+pub fn inputs() -> serde_json::Value {
+    let mut devices = Vec::new();
+    for id in cpal::available_hosts() {
+        let Ok(host) = cpal::host_from_id(id) else {
+            continue;
+        };
+        for device in host.input_devices().into_iter().flatten() {
+            let Ok(description) = device.description() else {
+                continue;
+            };
+            let name = description.name();
+            // Our own driver has nothing to capture, as it plays what comes from here.
+            if name.contains("OpenStage Audio") {
+                continue;
+            }
+            let configs = device.supported_input_configs().into_iter().flatten();
+            let channels = configs.map(|config| config.channels()).max();
+            devices.extend(channels.map(|channels| {
+                serde_json::json!({"name": name, "system": id.name(), "channels": channels})
+            }));
+        }
+    }
+    devices.into()
+}
+
 /// Finds an input device by any part of its name, or the system's default one.
 /// `host` limits the search to one audio system, such as ASIO.
 pub fn find_device(host: Option<&str>, name: Option<&str>) -> Result<Device> {

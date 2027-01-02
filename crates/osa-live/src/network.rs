@@ -2,6 +2,7 @@
 
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::mpsc::{self, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
@@ -9,20 +10,26 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use osa_control::{
-    Action, Connection, Gate, KeyState, Node, NodeConfig, NodeStatus, SinkConfig, SourceConfig,
+    Action, Gate, KeyState, Node, NodeConfig, NodeStatus, Save, SinkConfig, SourceConfig, level_of,
 };
-use osa_protocol::MAX_PACKET_LEN;
+use osa_protocol::{Health, MAX_PACKET_LEN};
+use osa_transport::Levels;
+use serde_json::{Map, Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::adapters::{adapters, discovery_port};
+use crate::journal::{self, Severity};
 use crate::port::{Letter, Port, lock};
+use crate::report::{Pauses, Reporter, Scene, SourceScene};
 use crate::store::{self, Computer};
-use crate::{device_id, random_id};
+use crate::{device_id, random_id, settings};
 
 /// How often to look for work when nothing arrives.
 const TICK: Duration = Duration::from_millis(20);
 /// How often to look whether files or network connections have changed.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// How often to look how loud the audio is, in seconds.
+const MEASURE_EVERY: f64 = 0.1;
 /// How often to try again if the discovery port cannot be opened.
 const REOPEN_EVERY: f64 = 5.0;
 /// The most announcements to read in a row, so that a flood cannot hold up the rest.
@@ -37,10 +44,16 @@ pub struct SinkSetup {
     pub channels: u16,
     /// Only accept audio from this computer, whatever the network says.
     pub from: Option<IpAddr>,
+    /// Whether the delay comes from a settings file, where others can change it.
+    pub adjustable: bool,
+    /// The shortest delay that works.
+    pub least_delay_ms: u16,
 }
 
 #[derive(Clone, Debug)]
 pub struct NetworkConfig {
+    /// What the program is called in reports and logs.
+    pub program: &'static str,
     /// The program's own UDP port. 0 takes any free one.
     pub port: u16,
     pub sink: Option<SinkSetup>,
@@ -52,9 +65,12 @@ pub struct Network {
     core: Arc<Core>,
     port: Port,
     /// Ending this ends the thread that reads and writes files.
-    files: Option<mpsc::Sender<Connection>>,
+    files: Option<mpsc::Sender<Job>>,
     threads: Vec<JoinHandle<()>>,
 }
+
+/// Something to write to disk, and its number.
+type Job = (u64, Save);
 
 /// What the threads share.
 struct Core {
@@ -62,8 +78,12 @@ struct Core {
     epoch: Instant,
     node: Mutex<Node>,
     wires: Wires,
-    sink_id: Option<u16>,
+    program: &'static str,
+    sink: Option<SinkSetup>,
+    stream_id: Option<u16>,
+    port: u16,
     device_id: u64,
+    notes: Mutex<Map<String, Value>>,
 }
 
 /// How a node's decisions are carried out.
@@ -72,7 +92,8 @@ struct Wires {
     discovery: Mutex<Option<UdpSocket>>,
     port: Arc<crate::port::Shared>,
     targets: Arc<crate::send::Targets>,
-    files: Mutex<Option<mpsc::Sender<Connection>>>,
+    sent_levels: Arc<Levels>,
+    files: Mutex<Option<mpsc::Sender<Job>>>,
     epoch: Instant,
 }
 
@@ -123,9 +144,9 @@ impl Wires {
                     let leased = targets.map(|t| (t.address.into(), time(t.until)));
                     self.targets.set_leased(leased.collect());
                 }
-                Action::Save(connection) => {
+                Action::Save { id, what } => {
                     if let Some(files) = &*lock(&self.files) {
-                        let _ = files.send(connection);
+                        let _ = files.send((id, what));
                     }
                 }
             }
@@ -145,6 +166,7 @@ impl Core {
         let mut actions = Vec::new();
         work(&mut node, self.now(), &mut actions);
         self.wires.perform(actions);
+        self.wires.port.set_patch(node.patch());
     }
 
     /// Talks to the others.
@@ -152,6 +174,7 @@ impl Core {
         let port = &self.wires.port;
         let mut reopen = f64::NEG_INFINITY;
         let mut wait = TICK;
+        let mut measured = f64::NEG_INFINITY;
         while !self.quit.load(Acquire) {
             if lock(&self.wires.discovery).is_none() && self.now() > reopen {
                 reopen = self.now() + REOPEN_EVERY;
@@ -168,6 +191,10 @@ impl Core {
                 // During a flood, real announcements would get lost while this waits.
                 wait = Duration::ZERO;
             }
+            if self.now() - measured >= MEASURE_EVERY {
+                measured = self.now();
+                self.measure();
+            }
             self.with_node(|node, now, out| {
                 for (bytes, from) in heard {
                     node.receive(&bytes, from, now, out);
@@ -182,29 +209,138 @@ impl Core {
         self.with_node(|node, now, out| node.stop(now, out));
     }
 
+    /// Notes how loud the audio is.
+    fn measure(&self) {
+        let levels = |levels: &Levels, channels: usize| -> Vec<_> {
+            levels.take(channels).into_iter().map(level_of).collect()
+        };
+        let listening = self.wires.port.listening();
+        let played = listening.map(|l| levels(&l.levels, l.controls.channels()));
+        let mut node = lock(&self.node);
+        let source = node.source().filter(|(.., running)| *running);
+        let channels = source.map_or(0, |(_, channels, _)| channels);
+        let sent = levels(&self.wires.sent_levels, channels.into());
+        node.note_levels(&sent, &played.unwrap_or_default(), self.now());
+    }
+
+    /// How well the audio arrives.
+    fn health(&self, sink: &SinkSetup, pauses: &mut Pauses) -> Health {
+        let port = &self.wires.port;
+        let mut health = Health {
+            sink_id: sink.sink_id,
+            adjustable: sink.adjustable,
+            ..Health::default()
+        };
+        let Some(listening) = port.listening() else {
+            return health;
+        };
+        let milliseconds = |frames: u64| frames / 48;
+        let small = |number: u64| u32::try_from(number).unwrap_or(u32::MAX);
+        let (player, requests) = (&listening.stats.player, &listening.stats.requests);
+        let pause = listening.stats.longest_pause.swap(0, Relaxed) / 1000;
+        let playing = player.playing.load(Relaxed);
+        let quiet = port.quiet_for().filter(|_| playing);
+        let quiet = quiet.map_or(0, |quiet| quiet.as_millis() as u64);
+        health.delay_ms = listening.controls.delay().as_millis() as u16;
+        health.longest_pause_ms = pauses.note(pause.max(quiet));
+        health.received = small(player.received.load(Relaxed));
+        health.missing = small(player.lost.load(Relaxed));
+        health.late = small(player.late.load(Relaxed));
+        health.recovered = small(requests.recovered.load(Relaxed));
+        health.silent_ms = small(milliseconds(player.silent_frames.load(Relaxed)));
+        health.jumps = small(player.jumps.load(Relaxed));
+        health.played_seconds = small(milliseconds(player.played_frames.load(Relaxed)) / 1000);
+        health
+    }
+
+    /// Everything that a report shows.
+    fn scene(&self, computer: &Computer) -> Scene {
+        let node = lock(&self.node);
+        let now = self.now();
+        let (source_levels, sink_levels) = node.levels(now);
+        let source = node
+            .source()
+            .map(|(stream_id, channels, running)| SourceScene {
+                stream_id,
+                running,
+                channels,
+                labels: node.labels().to_vec(),
+                levels: source_levels,
+            });
+        let sink = self.sink.map(|_| {
+            let patch = node.patch().to_vec();
+            (*node.health(), patch, sink_levels)
+        });
+        Scene {
+            status: node.status(now),
+            name: computer.name.clone(),
+            locked: computer.locked,
+            port: self.port,
+            sink,
+            source,
+            stray: self.wires.port.stray().map(|stray| stray.ip().to_string()),
+            notes: lock(&self.notes).clone(),
+        }
+    }
+
     /// Reads and writes files and looks at the network adapters. Any of that can take
     /// long, and must not hold up the thread that keeps connections alive.
-    fn keep_files(&self, jobs: &mpsc::Receiver<Connection>) {
+    fn keep_files(&self, jobs: &mpsc::Receiver<Job>) {
         // Another program, such as a virus scanner, can have a file open for a moment.
         // So whatever cannot be read is tried again until it can.
         let mut knows_connection = self.load_connection();
         let mut code_changed = None;
+        let (mut labels_changed, mut delay_changed) = (None, None);
+        let (mut reporter, mut pauses) = (Reporter::new(self.program), Pauses::default());
+        let mut computer = Computer {
+            name: String::new(),
+            locked: false,
+        };
+        let mut reported = None::<Instant>;
         loop {
             knows_connection = knows_connection || self.load_connection();
-            if let Ok(computer) = Computer::load() {
-                lock(&self.node).set_computer(computer.name, computer.locked);
+            if let Ok(now) = Computer::load() {
+                lock(&self.node).set_computer(now.name.clone(), now.locked);
+                computer = now;
+            }
+            if let Some(stream_id) = self.stream_id {
+                let changed = store::labels_path(stream_id).ok().and_then(time_of);
+                if labels_changed != Some(changed)
+                    && let Ok(labels) = store::load_labels(stream_id)
+                {
+                    labels_changed = Some(changed);
+                    lock(&self.node).set_labels(labels);
+                }
+            }
+            if let Some(sink) = self.sink.filter(|sink| sink.adjustable) {
+                let delay = settings::delay_of(sink.sink_id);
+                if delay.is_some() && delay != delay_changed {
+                    delay_changed = delay;
+                    let delay = delay.unwrap_or_default().max(sink.least_delay_ms);
+                    let port = &self.wires.port;
+                    port.set_delay(Duration::from_millis(delay.into()));
+                }
             }
             let adapters = adapters();
             self.with_node(|node, _, _| node.set_adapters(adapters));
             // Only when the file changes, since unsealing it takes a while.
-            let changed = code_time();
+            let changed = store::code_path().ok().and_then(time_of);
             if code_changed != Some(changed) {
                 let key = store::key_state();
                 code_changed = (!matches!(key, KeyState::Unreadable)).then_some(changed);
                 self.with_node(|node, _, out| node.set_key(key, out));
             }
+            if reported.is_none_or(|at| at.elapsed() >= LOOK_EVERY - TICK) {
+                reported = Some(Instant::now());
+                if let Some(sink) = &self.sink {
+                    let health = self.health(sink, &mut pauses);
+                    lock(&self.node).set_health(health);
+                }
+                reporter.look(self.scene(&computer));
+                crate::stop::look(self.program);
+            }
             match jobs.recv_timeout(LOOK_EVERY) {
-                Ok(connection) => knows_connection |= self.save(&connection),
+                Ok((id, what)) => knows_connection |= self.save(id, &what),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -213,32 +349,57 @@ impl Core {
 
     /// Returns whether the program knows now what it should play.
     fn load_connection(&self) -> bool {
-        let Some(sink_id) = self.sink_id else {
+        let Some(sink) = self.sink else {
             return true;
         };
-        let connection = store::load_connection(sink_id).ok();
+        let connection = store::load_connection(sink.sink_id).ok();
         lock(&self.node).set_connection(connection)
     }
 
-    /// Returns whether that worked.
-    fn save(&self, connection: &Connection) -> bool {
-        let Some(sink_id) = self.sink_id else {
-            return false;
+    /// Returns whether that was a connection, and it worked.
+    fn save(&self, id: u64, what: &Save) -> bool {
+        let missing = || io::Error::from(ErrorKind::NotFound);
+        let sink_id = self.sink.map(|sink| sink.sink_id).ok_or_else(missing);
+        let result = match what {
+            Save::Connection(connection) => {
+                sink_id.and_then(|sink_id| store::save_connection(sink_id, connection))
+            }
+            Save::Computer { name, locked } => Computer {
+                name: name.clone(),
+                locked: *locked,
+            }
+            .save(),
+            Save::Delay(delay_ms) => {
+                sink_id.and_then(|sink_id| settings::save_delay(sink_id, *delay_ms))
+            }
+            Save::Labels(labels) => {
+                let stream_id = self.stream_id.ok_or_else(missing);
+                stream_id.and_then(|stream_id| store::save_labels(stream_id, labels))
+            }
         };
-        let saved = store::save_connection(sink_id, connection).is_ok();
-        self.with_node(|node, now, out| node.saved(connection.revision, saved, now, out));
-        saved
+        if let Err(err) = &result {
+            let message = format!("A change could not be saved: {err}");
+            journal::write(Severity::Error, "not-saved", message, json!({}));
+        }
+        if let (Save::Delay(delay_ms), Ok(())) = (what, &result) {
+            let delay = Duration::from_millis((*delay_ms).into());
+            self.wires.port.set_delay(delay);
+        }
+        let saved = result.is_ok();
+        self.with_node(|node, now, out| node.saved(id, saved, now, out));
+        saved && matches!(what, Save::Connection(_))
     }
 }
 
-/// Tells whether the system code has changed: when, and how long the file is.
-fn code_time() -> Option<(SystemTime, u64)> {
-    let file = std::fs::metadata(store::code_path().ok()?).ok()?;
+/// Tells whether a file has changed: when, and how long it is.
+fn time_of(path: PathBuf) -> Option<(SystemTime, u64)> {
+    let file = std::fs::metadata(path).ok()?;
     Some((file.modified().ok()?, file.len()))
 }
 
 impl Network {
     pub fn start(config: NetworkConfig) -> Result<Self, String> {
+        journal::open(config.program);
         let device_id = device_id()
             .map_err(|err| format!("this computer's identity could not be read: {err}"))?;
         let port = Port::open((Ipv4Addr::UNSPECIFIED, config.port).into())?;
@@ -256,8 +417,9 @@ impl Network {
                     sink_id: sink.sink_id,
                     channels: sink.channels,
                     manual: sink.from.is_some(),
+                    least_delay_ms: sink.least_delay_ms,
                 }),
-                source: config.source,
+                source: config.source.clone(),
                 without_key: Gate::Anyone,
             },
             Box::new(random_id),
@@ -273,11 +435,16 @@ impl Network {
                 discovery: Mutex::default(),
                 port: Arc::clone(&port.shared),
                 targets: Arc::clone(&port.targets),
+                sent_levels: Arc::clone(&port.sent_levels),
                 files: Mutex::new(Some(files.clone())),
                 epoch,
             },
-            sink_id: sink.map(|sink| sink.sink_id),
+            program: config.program,
+            sink,
+            stream_id: config.source.map(|source| source.stream_id),
+            port: port.number(),
             device_id,
+            notes: Mutex::default(),
         });
         // From here on, dropping this ends whatever was started.
         let mut network = Self {
@@ -302,6 +469,11 @@ impl Network {
 
     pub fn port(&self) -> &Port {
         &self.port
+    }
+
+    /// Adds something to the report that only this kind of program knows.
+    pub fn note(&self, name: &str, value: impl Into<Value>) {
+        lock(&self.core.notes).insert(name.to_owned(), value.into());
     }
 
     pub fn device_id(&self) -> u64 {
@@ -349,6 +521,11 @@ pub struct Watcher(Arc<Core>);
 impl Watcher {
     pub fn status(&self) -> NodeStatus {
         self.0.status()
+    }
+
+    /// How long audio is held now, if anybody listens.
+    pub fn delay(&self) -> Option<Duration> {
+        Some(self.0.wires.port.listening()?.controls.delay())
     }
 
     /// Where audio came from lately that was not let in.

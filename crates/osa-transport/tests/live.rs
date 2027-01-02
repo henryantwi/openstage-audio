@@ -231,3 +231,61 @@ fn a_restarted_sender_is_picked_up_and_old_packets_are_ignored() {
     assert_eq!(out, [0; 96]);
     assert!(!player.stats().playing.load(Relaxed));
 }
+
+/// Changes the patch and the delay of a stream whose samples say what they are.
+#[test]
+fn the_patch_and_the_delay_change_while_it_plays() {
+    const SOURCE: usize = 6;
+    let value = |channel: usize, frame: u64| ((channel as i32 + 1) << 24) + frame as i32 * 256;
+    let mut packetizer = Packetizer::new(StreamConfig {
+        device_id: 1,
+        session_id: 1,
+        stream_id: 0,
+        sample_rate: 48_000,
+        channels: SOURCE as u16,
+        frames_per_packet: 48,
+        format: SampleFormat::Int24,
+    });
+    let delay = |ms| std::time::Duration::from_millis(ms);
+    let controls = std::sync::Arc::new(Controls::new(3, delay(20)));
+    let mut player = Player::with_controls(SOURCE, 48_000, std::sync::Arc::clone(&controls));
+    let mut heard = Vec::new();
+    for block in 0..400_u64 {
+        let now = (block + 1) as f64 / 1000.0;
+        let audio: Vec<i32> = (block * 48..block * 48 + 48)
+            .flat_map(|frame| (0..SOURCE).map(move |channel| value(channel, frame)))
+            .collect();
+        packetizer
+            .send_block(&audio, |packet| player.receive(packet, now))
+            .unwrap();
+        match block {
+            100 => controls.set_patch(&[5, SILENT, 1]),
+            200 => controls.set_delay(delay(60)),
+            300 => controls.set_delay(delay(5)),
+            350 => controls.set_patch(&[2, 99]),
+            _ => {}
+        }
+        let mut out = [7; 3 * 48];
+        player.render(now, &mut out);
+        heard.push(out);
+    }
+    // How long ago was the first frame of this block sent, in milliseconds?
+    let age = |block: usize, channel| {
+        let frame = (heard[block][0] - value(channel, 0)) / 256;
+        (block as f64 * 48.0 + 48.0 - f64::from(frame)) / 48.0
+    };
+    assert_eq!(heard[90][1] - heard[90][0], 1 << 24);
+    assert!((age(90, 0) - 20.0).abs() < 1.5, "{}", age(90, 0));
+    assert_eq!(heard[150][1], 0);
+    assert_eq!(heard[150][0] - heard[150][2], 4 << 24);
+    // While the delay grows, nothing is heard twice.
+    assert_eq!(heard[220], [0; 144]);
+    assert!((age(260, 5) - 60.0).abs() < 1.5, "{}", age(260, 5));
+    assert!((age(320, 5) - 5.0).abs() < 1.5, "{}", age(320, 5));
+    assert!((age(360, 2) - 5.0).abs() < 1.5, "{}", age(360, 2));
+    assert_eq!(heard[360][1..3], [0, 0]);
+    assert_eq!(player.stats().silent_frames.load(Relaxed), 0);
+    assert_eq!(player.stats().jumps.load(Relaxed), 0);
+}
+
+const SILENT: u16 = osa_protocol::SILENT;

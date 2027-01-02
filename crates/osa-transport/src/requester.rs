@@ -133,6 +133,13 @@ impl Requester {
         Self::new(Deadline::Player { delay, sample_rate })
     }
 
+    /// Follows a player whose delay has changed.
+    pub fn set_delay(&mut self, new: f64) {
+        if let Deadline::Player { delay, .. } = &mut self.deadline {
+            *delay = new;
+        }
+    }
+
     /// For use with a `StreamReceiver`.
     pub fn for_receiver() -> Self {
         Self::new(Deadline::Receiver(StreamReceiver::WINDOW_SECONDS))

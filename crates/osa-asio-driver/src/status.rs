@@ -129,7 +129,9 @@ impl Scene {
                 stray.ip()
             )?;
         }
-        describe_received(text, &self.settings, received)?;
+        let delay = self.network.delay();
+        let delay = delay.map_or(self.settings.delay_ms, |delay| delay.as_millis() as u32);
+        describe_received(text, delay, received)?;
         self.write_mix(text, stopped)
     }
 
@@ -162,7 +164,7 @@ impl Scene {
 
 fn describe_received(
     text: &mut String,
-    settings: &Settings,
+    delay_ms: u32,
     received: &ReceiveStats,
 ) -> std::fmt::Result {
     let (stats, requests) = (&received.player, &received.requests);
@@ -189,7 +191,7 @@ fn describe_received(
          Packets too late to play: {}\n\
          Packets in a format that cannot be played: {}\n\
          Packets dropped because the DAW was not keeping up: {}\n",
-        settings.delay_ms,
+        delay_ms,
         milliseconds(stats.played_frames.load(Relaxed)) / 1000.0,
         milliseconds(stats.silent_frames.load(Relaxed)),
         stats.jumps.load(Relaxed),

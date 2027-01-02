@@ -73,7 +73,7 @@ fn control_packets_match_the_reference() {
             expected_revision,
             source,
             name: name.into(),
-            patched: false,
+            patch: Vec::new(),
         })
     };
     let run_id = 0x99AA_BBCC;
@@ -124,6 +124,71 @@ fn control_packets_match_the_reference() {
         sink_id,
         run_id: 0x5566_7788,
     };
+    let patched = match connect(source, 7, "Studio") {
+        Message::Connect(connect) => Message::Connect(Connect {
+            patch: vec![4, SILENT, 0],
+            ..connect
+        }),
+        other => other,
+    };
+    let labels = |labels: &[&str]| labels.iter().map(|&label| label.into()).collect();
+    let received_labels = Message::Labels {
+        request: 9,
+        stream_id,
+        revision: 0x1234_5678,
+        first: 32,
+        labels: labels(&["Kick", "", "B\u{fc}hne"]),
+    };
+    let set_labels = Setting::Labels {
+        stream_id,
+        first: 7,
+        labels: labels(&["Vocal", "Bass DI"]),
+    };
+    let details = Message::State {
+        request: 6,
+        outcome: Outcome::Ok,
+        run_id,
+        records: vec![
+            Record::Patch {
+                sink_id,
+                patch: vec![4, SILENT, 0],
+            },
+            Record::Levels {
+                of: LevelsOf::Stream(0),
+                levels: vec![0, 40, NO_LEVEL],
+            },
+            Record::Levels {
+                of: LevelsOf::Sink(1),
+                levels: vec![12],
+            },
+            Record::Health(Health {
+                sink_id,
+                delay_ms: 200,
+                adjustable: true,
+                longest_pause_ms: 311,
+                received: 1000,
+                missing: 7,
+                late: 6,
+                recovered: 5,
+                silent_ms: 40,
+                jumps: 3,
+                played_seconds: 60,
+            }),
+            Record::Program(Program {
+                version: [1, 2, 3],
+                locked: true,
+                labels_revision: 0x1234_5678,
+            }),
+        ],
+    };
+    let delay = Setting::Delay {
+        sink_id,
+        delay_ms: 350,
+    };
+    let get_labels = Message::GetLabels {
+        stream_id,
+        first: 32,
+    };
     let key = key();
     for (name, counter, expected) in [
         ("hello", 0, Message::Hello),
@@ -135,6 +200,14 @@ fn control_packets_match_the_reference() {
         ("state", 5, state),
         ("connect", 6, connect(source, 7, "Studio")),
         ("disconnect", 7, connect(None, 8, "")),
+        ("connect-patched", 8, patched),
+        ("get-labels", 9, get_labels),
+        ("labels", 10, received_labels),
+        ("set-name", 11, Message::Set(Setting::Name("Stage".into()))),
+        ("set-locked", 12, Message::Set(Setting::Locked(true))),
+        ("set-delay", 13, Message::Set(delay)),
+        ("set-labels", 14, Message::Set(set_labels)),
+        ("state-details", 15, details),
     ] {
         let packet = vector(&format!("control-{name}"));
         let (envelope, message, signed) = Message::parse(&packet).unwrap();
@@ -169,6 +242,10 @@ fn damaged_packets_are_refused_and_never_crash() {
         "control-state",
         "control-connect",
         "control-grant",
+        "control-connect-patched",
+        "control-labels",
+        "control-set-labels",
+        "control-state-details",
     ];
     for name in names {
         let packet = vector(name);

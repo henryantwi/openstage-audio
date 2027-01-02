@@ -7,7 +7,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use osa_transport::{ResendQueue, StreamConfig, StreamSender, prioritise_thread};
+use osa_transport::{Levels, ResendQueue, StreamConfig, StreamSender, prioritise_thread};
 
 use crate::Piece;
 use crate::outbox::Outbox;
@@ -125,6 +125,8 @@ pub struct Job {
     pub resend: bool,
     /// Stop when the source has given no audio for this long.
     pub source_timeout: Option<Duration>,
+    /// Where to note how loud it is.
+    pub levels: Arc<Levels>,
 }
 
 impl Job {
@@ -137,6 +139,7 @@ impl Job {
             total_blocks: u64::MAX,
             resend: true,
             source_timeout: None,
+            levels: Arc::clone(&port.sent_levels),
         }
     }
 }
@@ -211,6 +214,7 @@ pub fn send(
             last_audio = Instant::now();
             match piece {
                 Piece::Audio(block) => {
+                    job.levels.note(block, job.config.channels.into());
                     let count = |packet: &[u8]| {
                         if listeners.is_empty() {
                             return;
@@ -404,9 +408,13 @@ mod tests {
             let (job, stats, quit) = (&job, &stats, &quit);
             scope.spawn(move || send(source, job, &requests, stats, quit));
             scope.spawn(move || {
-                for _ in 0..1200 {
+                // By the clock, since sleeping can take much longer than asked for.
+                let started = Instant::now();
+                for block in 0..1200 {
+                    while started.elapsed() < Duration::from_millis(block) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     writer.push(&[1_i32 << 8; 96]);
-                    std::thread::sleep(Duration::from_millis(1));
                 }
             });
             scope.spawn(|| {

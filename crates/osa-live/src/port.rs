@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use osa_control::Gate;
 use osa_protocol::{MAX_PACKET_LEN, MediaPacket, PacketKind, StreamRef};
-use osa_transport::{Player, PlayerStats, Requester, RequesterStats, prioritise_thread};
+use osa_transport::{
+    Controls, Levels, Player, PlayerStats, Requester, RequesterStats, prioritise_thread,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
@@ -31,6 +33,10 @@ const SEND_BUFFER: usize = 1 << 20;
 const READ_TIMEOUT: Duration = Duration::from_millis(50);
 /// How many requests for lost packets can wait. If there are more, receivers ask again.
 const QUEUE_REQUESTS: usize = 64;
+/// How many channels of a stream can be chosen from.
+const SOURCE_CHANNELS: usize = 128;
+/// The most channels of a stream that are measured.
+const MEASURED_CHANNELS: usize = 256;
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -46,10 +52,10 @@ struct Packet {
 /// How to play what arrives.
 #[derive(Clone, Copy, Debug)]
 pub struct ListenConfig {
-    /// Channels to play. Any others in the stream are left out.
+    /// Channels to play, each of which gets one channel of the stream.
     pub channels: usize,
     pub sample_rate: u32,
-    /// How long to hold audio before playing it.
+    /// How long to hold audio before playing it, unless `Port::set_delay` says otherwise.
     pub delay: Duration,
     /// The most audio that is played at once, which is therefore needed early.
     pub block: Duration,
@@ -62,6 +68,8 @@ pub struct ReceiveStats {
     pub requests: Arc<RequesterStats>,
     /// Packets lost because the audio thread was not keeping up.
     pub dropped: Arc<AtomicU64>,
+    /// The longest time between two packets since somebody last looked, in microseconds.
+    pub(crate) longest_pause: Arc<AtomicU64>,
     sender: Arc<Mutex<Option<SocketAddr>>>,
 }
 
@@ -77,6 +85,8 @@ pub struct Feed {
     packets: Consumer<Packet>,
     player: Player,
     epoch: Instant,
+    levels: Arc<Levels>,
+    channels: usize,
 }
 
 impl Feed {
@@ -104,6 +114,7 @@ impl Feed {
         }
         let due = due.duration_since(self.epoch).as_secs_f64();
         self.player.render(due, out);
+        self.levels.note(out, self.channels);
     }
 }
 
@@ -113,6 +124,10 @@ struct Path {
     requester: Requester,
     epoch: Instant,
     sender: Option<SocketAddr>,
+    controls: Arc<Controls>,
+    delay: Duration,
+    block: Duration,
+    last_arrival: Option<Instant>,
     stats: ReceiveStats,
     /// The player still has to be told that the stream ended.
     ended: bool,
@@ -120,13 +135,18 @@ struct Path {
 
 impl Path {
     fn receive(&mut self, packet: Packet, source: SocketAddr) {
-        let seconds = packet.arrival.duration_since(self.epoch).as_secs_f64();
+        let arrival = packet.arrival;
+        let seconds = arrival.duration_since(self.epoch).as_secs_f64();
         let follows = self
             .requester
             .receive(&packet.bytes[..packet.length], seconds);
         self.pass_on_end();
         if self.ended || self.packets.push(packet).is_err() {
             self.stats.dropped.fetch_add(1, Relaxed);
+        }
+        if follows && let Some(last) = self.last_arrival.replace(arrival) {
+            let pause = arrival.duration_since(last).as_micros() as u64;
+            self.stats.longest_pause.fetch_max(pause, Relaxed);
         }
         if follows && self.sender != Some(source) {
             self.sender = Some(source);
@@ -137,6 +157,7 @@ impl Path {
     fn end(&mut self) {
         self.requester.forget();
         self.sender = None;
+        self.last_arrival = None;
         self.ended = true;
     }
 
@@ -154,6 +175,12 @@ impl Path {
 
     fn poll(&mut self, socket: &UdpSocket) {
         self.pass_on_end();
+        let delay = self.controls.delay();
+        if delay != self.delay {
+            self.delay = delay;
+            let early = delay.as_secs_f64() - self.block.as_secs_f64();
+            self.requester.set_delay(early);
+        }
         if let Some(sender) = self.sender {
             let seconds = self.epoch.elapsed().as_secs_f64();
             // If a request is lost, another one follows.
@@ -249,9 +276,56 @@ pub(crate) struct Shared {
     /// Audio came from the right place, but from an unknown session.
     pub unknown_session: AtomicBool,
     stray: Mutex<Option<Stray>>,
+    knobs: Mutex<Knobs>,
+}
+
+/// What `listen` returned last, and how it should play.
+#[derive(Default)]
+struct Knobs {
+    delay: Option<Duration>,
+    patch: Vec<u16>,
+    listening: Option<Listening>,
+}
+
+/// Audio that is being played, as other threads see it.
+#[derive(Clone)]
+pub(crate) struct Listening {
+    pub controls: Arc<Controls>,
+    pub stats: ReceiveStats,
+    pub levels: Arc<Levels>,
 }
 
 impl Shared {
+    /// Changes how long audio is held, now and whenever somebody listens.
+    pub fn set_delay(&self, delay: Duration) {
+        let mut knobs = lock(&self.knobs);
+        knobs.delay = Some(delay);
+        if let Some(listening) = &knobs.listening {
+            listening.controls.set_delay(delay);
+        }
+    }
+
+    pub fn set_patch(&self, patch: &[u16]) {
+        let mut knobs = lock(&self.knobs);
+        if knobs.patch != patch {
+            knobs.patch = patch.to_vec();
+            if let Some(listening) = &knobs.listening {
+                listening.controls.set_patch(patch);
+            }
+        }
+    }
+
+    pub fn listening(&self) -> Option<Listening> {
+        lock(&self.knobs).listening.clone()
+    }
+
+    /// For how long nothing was let in.
+    pub fn quiet_for(&self) -> Option<Duration> {
+        let last = self.last_audio.load(Relaxed).checked_sub(1)?;
+        let now = self.epoch.elapsed();
+        Some(now.saturating_sub(Duration::from_millis(last)))
+    }
+
     fn change(&self, work: impl FnOnce(&mut Changes)) {
         work(&mut lock(&self.changes));
         self.version.fetch_add(1, Release);
@@ -277,6 +351,8 @@ pub struct Port {
     pub(crate) socket: Arc<UdpSocket>,
     pub(crate) shared: Arc<Shared>,
     pub(crate) targets: Arc<Targets>,
+    /// Of the audio that is sent.
+    pub(crate) sent_levels: Arc<Levels>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -318,6 +394,7 @@ impl Port {
             last_audio: AtomicU64::new(0),
             unknown_session: AtomicBool::new(false),
             stray: Mutex::default(),
+            knobs: Mutex::default(),
         });
         let (thread_socket, thread_shared) = (Arc::clone(&socket), Arc::clone(&shared));
         let thread = std::thread::Builder::new()
@@ -328,6 +405,7 @@ impl Port {
             socket,
             shared,
             targets: Arc::default(),
+            sent_levels: Arc::new(Levels::new(MEASURED_CHANNELS)),
             thread: Some(thread),
         })
     }
@@ -342,6 +420,16 @@ impl Port {
         self.shared.set_gate(gate);
     }
 
+    /// Changes how long audio is held before it is played.
+    pub fn set_delay(&self, delay: Duration) {
+        self.shared.set_delay(delay);
+    }
+
+    /// How long audio is held now, if anybody listens.
+    pub fn delay(&self) -> Option<Duration> {
+        Some(self.shared.listening()?.controls.delay())
+    }
+
     /// Always sends this program's audio to an address from the settings.
     pub fn set_fixed_target(&self, address: SocketAddr) {
         self.targets.set_fixed(address);
@@ -350,20 +438,36 @@ impl Port {
     /// Gets the audio that is let in from now on, instead of whoever got it before.
     pub fn listen(&self, config: ListenConfig) -> (Feed, ReceiveStats) {
         let (producer, packets) = RingBuffer::new(QUEUE_PACKETS);
-        let (delay, block) = (config.delay.as_secs_f64(), config.block.as_secs_f64());
-        let player = Player::new(config.channels, config.sample_rate, delay);
-        let requester = Requester::for_player(delay - block, config.sample_rate);
+        let mut knobs = lock(&self.shared.knobs);
+        let delay = knobs.delay.unwrap_or(config.delay);
+        let controls = Arc::new(Controls::new(config.channels, delay));
+        controls.set_patch(&knobs.patch);
+        let stored = config.channels.max(SOURCE_CHANNELS);
+        let player = Player::with_controls(stored, config.sample_rate, Arc::clone(&controls));
+        let early = delay.as_secs_f64() - config.block.as_secs_f64();
+        let requester = Requester::for_player(early, config.sample_rate);
+        let levels = Arc::new(Levels::new(config.channels));
         let stats = ReceiveStats {
             player: player.stats(),
             requests: requester.stats(),
             ..ReceiveStats::default()
         };
+        knobs.listening = Some(Listening {
+            controls: Arc::clone(&controls),
+            stats: stats.clone(),
+            levels: Arc::clone(&levels),
+        });
+        drop(knobs);
         let epoch = Instant::now();
         let path = Path {
             packets: producer,
             requester,
             epoch,
             sender: None,
+            controls,
+            delay,
+            block: config.block,
+            last_arrival: None,
             stats: stats.clone(),
             ended: false,
         };
@@ -372,6 +476,8 @@ impl Port {
             packets,
             player,
             epoch,
+            levels,
+            channels: config.channels,
         };
         (feed, stats)
     }
