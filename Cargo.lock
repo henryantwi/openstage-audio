@@ -2245,7 +2245,7 @@ dependencies = [
 
 [[package]]
 name = "osa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "osa-control",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "osa-asio-driver"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "osa-control",
  "osa-live",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "osa-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "ctrlc",
@@ -2283,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "osa-control"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hmac",
  "osa-protocol",
@@ -2292,7 +2292,7 @@ dependencies = [
 
 [[package]]
 name = "osa-desk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "osa-control",
  "osa-live",
@@ -2305,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "osa-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "eframe",
@@ -2318,11 +2318,12 @@ dependencies = [
  "osa-transport",
  "serde",
  "serde_json",
+ "winresource",
 ]
 
 [[package]]
 name = "osa-devices"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "winreg",
@@ -2330,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "osa-input"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "osa-live",
@@ -2340,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "osa-listen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "osa-live",
@@ -2348,11 +2349,12 @@ dependencies = [
  "osa-transport",
  "serde_json",
  "windows-sys 0.61.2",
+ "winresource",
 ]
 
 [[package]]
 name = "osa-live"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "dasp_sample",
@@ -2371,11 +2373,11 @@ dependencies = [
 
 [[package]]
 name = "osa-protocol"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "osa-receive"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ctrlc",
  "osa-live",
@@ -2388,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "osa-recorder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dasp_sample",
  "hound",
@@ -2398,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "osa-send"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "ctrlc",
@@ -2414,12 +2416,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "osa-setup"
+version = "0.2.0"
+dependencies = [
+ "egui",
+ "flate2",
+ "osa-asio-driver",
+ "osa-desk",
+ "osa-desktop",
+ "osa-live",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows",
+ "winreg",
+ "winresource",
+]
+
+[[package]]
 name = "osa-test-signal"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "osa-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "osa-protocol",
  "osa-test-signal",
@@ -2792,7 +2812,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2892,6 +2912,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.12",
+]
+
+[[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
 ]
 
 [[package]]
@@ -3203,6 +3232,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3231,6 +3275,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
@@ -3873,6 +3923,16 @@ checksum = "cb5a765337c50e9ec252c2069be9bf91c7df47afb103b642ba3a53bf8101be97"
 dependencies = [
  "cfg-if",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "toml",
+ "version_check",
 ]
 
 [[package]]

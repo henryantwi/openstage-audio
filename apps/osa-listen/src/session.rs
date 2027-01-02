@@ -50,6 +50,7 @@ pub fn play(options: &Options, shared: &Shared, ended: &impl Fn() -> bool) {
     let Some(network) = keep_trying(shared, ended, start) else {
         return;
     };
+    network.note_options();
     // Again if somebody chose another device.
     while keep_trying(shared, ended, || {
         play_once(options, shared, &network, ended)

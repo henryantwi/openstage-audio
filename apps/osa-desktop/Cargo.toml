@@ -1,0 +1,25 @@
+[package]
+name = "osa-desktop"
+description = "The windows of OpenStage Audio: the Controller and the sound card settings"
+version.workspace = true
+edition.workspace = true
+# What egui needs, which is more than the rest.
+rust-version = "1.95"
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
+egui = "0.38"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+osa-control = { path = "../../crates/osa-control" }
+osa-desk = { path = "../../crates/osa-desk" }
+osa-live = { path = "../../crates/osa-live" }
+osa-protocol = { path = "../../crates/osa-protocol" }
+osa-transport = { path = "../../crates/osa-transport" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
+
+[build-dependencies]
+winresource = "0.1"

@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -17,6 +18,11 @@ use crate::Shared;
 const WIDTH: i32 = 560;
 const HEIGHT: i32 = 300;
 const REFRESH_MS: u32 = 100;
+/// The number that build.rs gives the icon.
+const ICON: *const u16 = std::ptr::without_provenance(1);
+/// The colours of the other windows, with blue first.
+const BACKGROUND: u32 = 0x001B_1715;
+const TEXT: u32 = 0x00ED_EAE8;
 
 /// The program has one window, and Windows calls its procedure without context.
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
@@ -57,7 +63,7 @@ pub fn run(title: &str, shared: &Arc<Shared>) {
             hInstance: instance,
             lpszClassName: w!("OsaListen"),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: LoadIconW(instance, ICON),
             ..std::mem::zeroed()
         };
         RegisterClassW(&class);
@@ -78,6 +84,14 @@ pub fn run(title: &str, shared: &Arc<Shared>) {
         if window.is_null() {
             return;
         }
+        let dark: i32 = 1;
+        // Old versions of Windows do not know this, and then the frame stays light.
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const dark).cast(),
+            size_of::<i32>() as u32,
+        );
         SetTimer(window, 1, REFRESH_MS, None);
         ShowWindow(window, SW_SHOWNORMAL);
         let mut message = std::mem::zeroed();
@@ -153,9 +167,11 @@ unsafe fn paint(window: HWND) {
         );
         let old_font = SelectObject(memory, font);
 
-        FillRect(memory, &area, GetSysColorBrush(COLOR_WINDOW));
+        let brush = CreateSolidBrush(BACKGROUND);
+        FillRect(memory, &area, brush);
+        DeleteObject(brush);
         SetBkMode(memory, TRANSPARENT as i32);
-        SetTextColor(memory, GetSysColor(COLOR_WINDOWTEXT));
+        SetTextColor(memory, TEXT);
         let margin = scaled(16);
         let mut inside = RECT {
             left: margin,
