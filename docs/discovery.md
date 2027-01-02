@@ -293,6 +293,34 @@ needed more than 23 ms. No waiting time covers that, so a cable is the answer.
 **Reaper lets go of the device** when it is stopped and another window is in front, unless that is
 switched off in its settings. The sound then stops until Reaper is in front again.
 
+## Phase 9: the windows and the installer
+
+Everything here ran on one laptop. Three pretend computers ran in it at the same time, each
+with its own folder: a console with named channels, a DAW, and a computer that plays the mix.
+The installer ran in a practice folder, without changing Windows. Neither has been used on two real
+computers yet.
+
+The windows were operated from scripts, which clicked, typed and took pictures of every page.
+
+| Tried | Result |
+|---|---|
+| One channel was patched to another input | It was heard there, and the rest went on |
+| Three changes were taken back in a row | Everything was as before |
+| Somebody else changed the same thing first | Taking back was refused, and their change stayed |
+| A name was typed, and the window was closed at once | The name was sent |
+| The computer that played the mix was killed | It was listed as a problem within 20 seconds |
+| The laptop was too busy | The log blamed the computer for the gap, not the network |
+
+**Taking back the last change is not simple.** At first, a third Ctrl+Z failed, because the
+changes had lost their order. And a change that arrived late could undo what somebody else did in
+between. Now each change says which state it is based on, and is refused if that has passed.
+
+**A computer that is gone is easily overlooked.** It used to vanish from the list, which then
+looked fine. Now it stays there and is a problem, unless somebody closed its program.
+
+**An update must not change how the sender runs.** The installer stops running programs and
+starts them again. So the sender now reports its options, and the installer uses the same ones.
+
 ## Development machine
 
 | Item | Found |

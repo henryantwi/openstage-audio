@@ -1,0 +1,55 @@
+# How OpenStage Audio works. The main row is y = 344. The Controller is above it, Reaper below.
+# See README.md in this folder for how to draw it again.
+canvas: {width: 1280, height: 752}
+title: How OpenStage Audio works
+subtitle: The console's channels go to the DAW, and the DAW's stereo mix goes to the stream, over an ordinary network
+credits: "Logos of OBS Studio and YouTube: Simple Icons (CC0)"
+edgeKinds:
+  repair: {color: "#C2410C", dash: "4 3", width: 1.5, legend: "“Send that again”, for packets that got lost"}
+
+elements:
+  - {id: system, type: group, x: 168, y: 96, w: 992, h: 488, color: "#94A3B8", fill: "#F8FAFC", dashed: true,
+     label: [{text: "Computers with the same system code", size: 14, weight: 700}]}
+  - {id: stage, type: group, x: 184, y: 240, w: 184, h: 176, color: "#64748B", fill: "#FFFFFF",
+     label: [{text: Console laptop, size: 14, weight: 700}]}
+  - {id: studio, type: group, x: 496, y: 240, w: 232, h: 328, color: "#64748B", fill: "#FFFFFF",
+     label: [{text: Reaper laptop, size: 14, weight: 700}]}
+  - {id: stream, type: group, x: 840, y: 240, w: 304, h: 176, color: "#64748B", fill: "#FFFFFF",
+     label: [{text: Streaming computer, size: 14, weight: 700}]}
+
+  - {id: controller, type: box, x: 512, y: 112, w: 200, h: 80, color: "#2563EB", fill: "#EFF6FF",
+     label: [{text: OSA Controller, size: 15}, {text: "patches, names, problems", size: 12}, {text: on any of the computers, size: 12}]}
+  - {id: wing, type: box, x: 16, y: 304, w: 104, h: 80,
+     label: [{text: WING, size: 15}, {text: console, size: 12}]}
+  - {id: send, type: box, x: 200, y: 304, w: 152, h: 80, color: "#1E293B",
+     label: [{text: osa-send, size: 15}, {text: sends every channel, size: 12}]}
+  - {id: card, type: box, x: 512, y: 304, w: 200, h: 80, color: "#1E293B",
+     label: [{text: OSA Virtual Soundcard, size: 15}, {text: "a sound card for the DAW", size: 12}, {text: "48 inputs, 2 outputs", size: 12}]}
+  - {id: reaper, type: box, x: 512, y: 472, w: 200, h: 80,
+     label: [{text: Reaper, size: 15}, {text: records every channel, size: 12}, {text: and makes the mix, size: 12}]}
+  - {id: listen, type: box, x: 856, y: 304, w: 168, h: 80, color: "#1E293B",
+     label: [{text: osa-listen, size: 15}, {text: plays the mix, size: 12}]}
+  - {id: obs, type: icon, icon: "simpleicons:obsstudio", cx: 1096, cy: 344, size: 44,
+     label: [{text: OBS Studio, size: 13}]}
+  - {id: yt, type: icon, icon: "simpleicons:youtube", cx: 1216, cy: 344, size: 40, label: [{text: Live stream, size: 13}]}
+
+edges:
+  - {from: wing, to: send, label: [{text: USB, size: 13}], labelAt: [144, 326]}
+  - {from: send, to: card, fromSide: right, fromSlot: 0.3, toSide: left, toSlot: 0.3,
+     label: [{text: 48 channels, size: 13}], labelAt: [432, 312]}
+  - {from: card, to: send, kind: repair, fromSide: left, fromSlot: 0.7, toSide: right, toSlot: 0.7}
+  - {from: card, to: reaper, fromSide: bottom, fromSlot: 0.25, toSide: top, toSlot: 0.25,
+     label: [{text: channels, size: 13}], labelAt: [598, 428]}
+  - {from: reaper, to: card, fromSide: top, fromSlot: 0.75, toSide: bottom, toSlot: 0.75,
+     label: [{text: mix, size: 13}], labelAt: [682, 428]}
+  - {from: card, to: listen, fromSide: right, fromSlot: 0.3, toSide: left, toSlot: 0.3,
+     label: [{text: stereo mix, size: 13}], labelAt: [784, 312]}
+  - {from: listen, to: card, kind: repair, fromSide: left, fromSlot: 0.7, toSide: right, toSlot: 0.7}
+  - {from: listen, to: obs}
+  - {from: obs, to: yt}
+  - {from: controller, to: send, kind: control, fromSide: left, toSide: top, toSlot: 0.85}
+  - {from: controller, to: card, kind: control, fromSide: bottom, fromSlot: 0.85, toSide: top, toSlot: 0.85}
+  - {from: controller, to: listen, kind: control, fromSide: right, toSide: top, toSlot: 0.9}
+
+legend: {x: 16, y: 616, w: 360, order: [data, repair, control],
+  labels: {data: "Audio, straight from computer to computer", control: "Instructions, signed with the system code"}}

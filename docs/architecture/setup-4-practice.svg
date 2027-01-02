@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" height="712" viewBox="0 0 960 712" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif">
+<title>Setup 4: practice at home</title><defs>
+<marker id="m_data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1E293B"/></marker>
+<marker id="m_control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563EB"/></marker>
+<marker id="m_alert" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#DC2626"/></marker>
+<marker id="m_sync" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+<marker id="m_deploy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+<marker id="m_telemetry" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0891B2"/></marker>
+<marker id="m_async" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7C3AED"/></marker>
+<marker id="m_optional" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94A3B8"/></marker>
+<marker id="m_cable" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94A3B8"/></marker>
+</defs>
+<rect width="960" height="712" fill="#FFFFFF"/>
+<text x="40.0" y="44.0" text-anchor="start" font-size="22" font-weight="700" fill="#1E293B">Setup 4: practice at home</text>
+<text x="40.0" y="69.5" text-anchor="start" font-size="13" font-weight="400" fill="#64748B">No console: OSA makes a different test tone for each channel.</text>
+<rect x="48" y="96" width="272" height="344" rx="14" fill="#F8FAFC" stroke="#64748B" stroke-width="1.5"/>
+<text x="64.0" y="129.0" text-anchor="start" font-size="14" font-weight="700" fill="#1E293B">Console laptop: Stage</text>
+<rect x="64" y="152" width="240" height="80" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+<text x="184.0" y="190.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">osa-send</text>
+<text x="184.0" y="205.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">test tones instead of a console</text>
+<rect x="64" y="288" width="240" height="80" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+<text x="184.0" y="326.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">osa-listen</text>
+<text x="184.0" y="341.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">plays the mix</text>
+<rect x="456" y="96" width="256" height="344" rx="14" fill="#F8FAFC" stroke="#64748B" stroke-width="1.5"/>
+<text x="472.0" y="129.0" text-anchor="start" font-size="14" font-weight="700" fill="#1E293B">Reaper laptop: Studio</text>
+<rect x="472" y="152" width="224" height="216" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+<text x="584.0" y="258.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">Reaper</text>
+<text x="584.0" y="273.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">OSA Virtual Soundcard</text>
+<rect x="472" y="384" width="224" height="40" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
+<text x="584.0" y="409.5" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">OSA Controller</text>
+<rect x="284" y="520" width="208" height="64" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+<text x="388.0" y="550.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">Home router</text>
+<text x="388.0" y="565.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">cable, or Wi-Fi</text>
+<rect x="16" y="616" width="278.4" height="70" rx="8" fill="#FFFFFF" stroke="#CBD5E1"/>
+<text x="28" y="634" font-size="11" font-weight="700" fill="#1E293B">Legend</text>
+<line x1="30" y1="652" x2="74" y2="652" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<text x="82" y="656" font-size="11" fill="#1E293B">Audio, and who gets it</text>
+<line x1="30" y1="670" x2="74" y2="670" stroke="#94A3B8" stroke-width="3" marker-end="url(#m_cable)" marker-start="url(#m_cable)"/>
+<text x="82" y="674" font-size="11" fill="#1E293B">Home network: a cable, or Wi-Fi</text>
+<polyline points="304,192.0032 472,192.0032" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<rect x="346.8" y="167.5" width="82.4" height="17.0" fill="#FFFFFF" fill-opacity="0.92" rx="3"/>
+<text x="388.0" y="181.5" text-anchor="middle" font-size="13" font-weight="400" fill="#1E293B">48 channels</text>
+<polyline points="472,328.0 304,328.0" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<rect x="350.2" y="303.5" width="75.6" height="17.0" fill="#FFFFFF" fill-opacity="0.92" rx="3"/>
+<text x="388.0" y="317.5" text-anchor="middle" font-size="13" font-weight="400" fill="#1E293B">stereo mix</text>
+<polyline points="184.0,440 184.0,552.0 284,552.0" fill="none" stroke="#94A3B8" stroke-width="3" marker-end="url(#m_cable)" marker-start="url(#m_cable)"/>
+<polyline points="584.0,440 584.0,552.0 492,552.0" fill="none" stroke="#94A3B8" stroke-width="3" marker-end="url(#m_cable)" marker-start="url(#m_cable)"/>
+</svg>

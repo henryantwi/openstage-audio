@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="944" height="752" viewBox="0 0 944 752" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif">
+<title>Setup 3: recording, with a backup</title><defs>
+<marker id="m_data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1E293B"/></marker>
+<marker id="m_control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563EB"/></marker>
+<marker id="m_alert" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#DC2626"/></marker>
+<marker id="m_sync" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+<marker id="m_deploy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+<marker id="m_telemetry" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0891B2"/></marker>
+<marker id="m_async" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7C3AED"/></marker>
+<marker id="m_optional" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94A3B8"/></marker>
+<marker id="m_cable" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94A3B8"/></marker>
+</defs>
+<rect width="944" height="752" fill="#FFFFFF"/>
+<text x="40.0" y="44.0" text-anchor="start" font-size="22" font-weight="700" fill="#1E293B">Setup 3: recording, with a backup</text>
+<text x="40.0" y="69.5" text-anchor="start" font-size="13" font-weight="400" fill="#64748B">Two laptops record the same channels. If one fails, the other has everything.</text>
+<rect x="16" y="232" width="104" height="80" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+<text x="68.0" y="270.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">WING</text>
+<text x="68.0" y="285.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">console</text>
+<rect x="192" y="176" width="208" height="232" rx="14" fill="#F8FAFC" stroke="#64748B" stroke-width="1.5"/>
+<text x="208.0" y="209.0" text-anchor="start" font-size="14" font-weight="700" fill="#1E293B">Console laptop: Stage</text>
+<rect x="208" y="232" width="176" height="80" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+<text x="296.0" y="270.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">osa-send</text>
+<text x="296.0" y="285.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">48 channels of the WING</text>
+<rect x="208" y="344" width="176" height="40" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
+<text x="296.0" y="369.5" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">OSA Controller</text>
+<rect x="632" y="96" width="240" height="184" rx="14" fill="#F8FAFC" stroke="#64748B" stroke-width="1.5"/>
+<text x="648.0" y="129.0" text-anchor="start" font-size="14" font-weight="700" fill="#1E293B">Reaper laptop: Studio</text>
+<rect x="648" y="152" width="208" height="96" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+<text x="752.0" y="198.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">Reaper</text>
+<text x="752.0" y="213.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">OSA Virtual Soundcard</text>
+<rect x="632" y="328" width="240" height="184" rx="14" fill="#F8FAFC" stroke="#64748B" stroke-width="1.5"/>
+<text x="648.0" y="361.0" text-anchor="start" font-size="14" font-weight="700" fill="#1E293B">Backup laptop: Backup</text>
+<rect x="648" y="384" width="208" height="96" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+<text x="752.0" y="430.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">Reaper</text>
+<text x="752.0" y="445.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">OSA Virtual Soundcard</text>
+<rect x="208" y="544" width="176" height="64" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+<text x="296.0" y="574.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">Network switch</text>
+<text x="296.0" y="589.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">1 gigabit</text>
+<rect x="16" y="640" width="336.0" height="70" rx="8" fill="#FFFFFF" stroke="#CBD5E1"/>
+<text x="28" y="658" font-size="11" font-weight="700" fill="#1E293B">Legend</text>
+<line x1="30" y1="676" x2="74" y2="676" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<text x="82" y="680" font-size="11" fill="#1E293B">Audio, and who gets it</text>
+<line x1="30" y1="694" x2="74" y2="694" stroke="#94A3B8" stroke-width="3" marker-end="url(#m_cable)" marker-start="url(#m_cable)"/>
+<text x="82" y="698" font-size="11" fill="#1E293B">Network cable, which carries all of this</text>
+<polyline points="120,272.0 208,272.0" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<rect x="141.9" y="247.5" width="28.3" height="17.0" fill="#FFFFFF" fill-opacity="0.92" rx="3"/>
+<text x="156.0" y="261.5" text-anchor="middle" font-size="13" font-weight="400" fill="#1E293B">USB</text>
+<polyline points="384,256.0 488,256 488,200 648,200.0" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<rect x="526.8" y="179.5" width="82.4" height="17.0" fill="#FFFFFF" fill-opacity="0.92" rx="3"/>
+<text x="568.0" y="193.5" text-anchor="middle" font-size="13" font-weight="400" fill="#1E293B">48 channels</text>
+<polyline points="384,288.0 488,288 488,432 648,432.0" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<rect x="526.8" y="411.5" width="82.4" height="17.0" fill="#FFFFFF" fill-opacity="0.92" rx="3"/>
+<text x="568.0" y="425.5" text-anchor="middle" font-size="13" font-weight="400" fill="#1E293B">48 channels</text>
+<polyline points="296.0,408 296.0,544" fill="none" stroke="#94A3B8" stroke-width="3" marker-end="url(#m_cable)" marker-start="url(#m_cable)"/>
+<polyline points="384,592.0 912,592 912,188 872,188.0" fill="none" stroke="#94A3B8" stroke-width="3" marker-end="url(#m_cable)" marker-start="url(#m_cable)"/>
+<polyline points="384,560.0 752.0,560.0 752.0,512" fill="none" stroke="#94A3B8" stroke-width="3" marker-end="url(#m_cable)" marker-start="url(#m_cable)"/>
+</svg>

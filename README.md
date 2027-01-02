@@ -10,7 +10,7 @@ It can also carry the DAW's stereo mix to a third computer, for streaming:
     DAW -> Ethernet -> streaming laptop -> OBS
 
 The computers find each other, remember who plays what, and connect again by themselves after
-a restart.
+a restart. [How it works](docs/architecture/README.md) shows this in pictures, with example setups.
 
 **Status:** phase 9. OSA can capture every input channel of an audio device, send it over a
 network, ask again for packets that get lost, and play what arrives through an ASIO device that
@@ -264,6 +264,7 @@ ASIO is a trademark of Steinberg Media Technologies GmbH.
 
 ## Documents
 
+- [How it works](docs/architecture/README.md), with pictures and example setups
 - [Installation guide](docs/install.md), for up to three computers
 - [Logs and scripts](docs/scripting.md), to read what happened and to control everything
 - [Roadmap](docs/roadmap.md)

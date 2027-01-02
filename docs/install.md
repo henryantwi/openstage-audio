@@ -7,6 +7,7 @@ This sets up OpenStage Audio (OSA) on up to three Windows 11 computers:
 - **Streaming computer**: plays the mix, so OBS can stream it.
 
 **Only have two laptops?** Let the console laptop do the streaming computer's job too.
+[Pictures of these and other setups](architecture/README.md#example-setups) show what goes where.
 
 OSA has not been tried with a real WING or with OBS yet. Try everything before you rely on it in
 a show.
@@ -104,7 +105,7 @@ the Controller at any time, and the sound goes on.
 - **Name the channels** on the page **Channel names**, such as "Lead vocal".
 - **Save the setup** on the page **Saved setups**, such as "Sunday service". If somebody changes
   something, one click brings it back.
-- **Lock each computer** with the lock at the top, or on the page **Computers**. Then nobody changes
+- **Lock each computer** with the lock at the bottom left, or on the page **Computers**. Then nobody changes
   it by accident.
 
 ## Every time after this

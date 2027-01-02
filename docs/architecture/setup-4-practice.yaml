@@ -1,0 +1,31 @@
+canvas: {width: 960, height: 712}
+title: "Setup 4: practice at home"
+subtitle: "No console: OSA makes a different test tone for each channel."
+edgeKinds:
+  cable: {color: "#94A3B8", width: 3, both: true, legend: "Network cable"}
+
+elements:
+  - {id: stage, type: group, x: 48, y: 96, w: 272, h: 344, color: "#64748B", fill: "#F8FAFC",
+     label: [{text: "Console laptop: Stage", size: 14, weight: 700}]}
+  - {id: send, type: box, x: 64, y: 152, w: 240, h: 80,
+     label: [{text: "osa-send", size: 15}, {text: "test tones instead of a console", size: 12}]}
+  - {id: listen, type: box, x: 64, y: 288, w: 240, h: 80,
+     label: [{text: "osa-listen", size: 15}, {text: "plays the mix", size: 12}]}
+  - {id: studio, type: group, x: 456, y: 96, w: 256, h: 344, color: "#64748B", fill: "#F8FAFC",
+     label: [{text: "Reaper laptop: Studio", size: 14, weight: 700}]}
+  - {id: daw, type: box, x: 472, y: 152, w: 224, h: 216,
+     label: [{text: "Reaper", size: 15}, {text: "OSA Virtual Soundcard", size: 12}]}
+  - {id: ctl, type: box, x: 472, y: 384, w: 224, h: 40, color: "#2563EB", fill: "#EFF6FF",
+     label: [{text: "OSA Controller", size: 15}]}
+  - {id: switch, type: box, x: 284, y: 520, w: 208, h: 64,
+     label: [{text: "Home router", size: 15}, {text: "cable, or Wi-Fi", size: 12}]}
+
+edges:
+  - {from: send, to: daw, fromSide: right, toSide: left, toSlot: 0.1852,
+     label: [{text: 48 channels, size: 13}], labelAt: [388, 176]}
+  - {from: daw, to: listen, fromSide: left, fromSlot: 0.8148, toSide: right,
+     label: [{text: stereo mix, size: 13}], labelAt: [388, 312]}
+  - {from: stage, to: switch, kind: cable, fromSide: bottom, toSide: left}
+  - {from: studio, to: switch, kind: cable, fromSide: bottom, toSide: right}
+
+legend: {x: 16, y: 616, w: 336, order: [data, cable], labels: {data: "Audio, and who gets it", cable: "Home network: a cable, or Wi-Fi"}}

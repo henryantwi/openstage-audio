@@ -1,0 +1,40 @@
+canvas: {width: 960, height: 712}
+title: "Setup 2: two laptops"
+subtitle: "The console laptop streams too."
+credits: "Logos of OBS Studio and YouTube: Simple Icons (CC0)"
+edgeKinds:
+  cable: {color: "#94A3B8", width: 3, both: true, legend: "Network cable"}
+
+elements:
+  - {id: stage, type: group, x: 192, y: 96, w: 272, h: 344, color: "#64748B", fill: "#F8FAFC",
+     label: [{text: "Console laptop: Stage", size: 14, weight: 700}]}
+  - {id: wing, type: box, x: 16, y: 152, w: 104, h: 80,
+     label: [{text: "WING", size: 15}, {text: "console", size: 12}]}
+  - {id: send, type: box, x: 208, y: 152, w: 240, h: 80,
+     label: [{text: "osa-send", size: 15}, {text: "48 channels of the WING", size: 12}]}
+  - {id: listen, type: box, x: 320, y: 288, w: 128, h: 80,
+     label: [{text: "osa-listen", size: 15}, {text: "plays the mix", size: 12}]}
+  - {id: obs, type: icon, icon: "simpleicons:obsstudio", cx: 248, cy: 328, size: 40, label: [{text: OBS, size: 13}]}
+  - {id: yt, type: icon, icon: "simpleicons:youtube", cx: 68, cy: 328, size: 40, label: [{text: Live stream, size: 13}]}
+  - {id: studio, type: group, x: 600, y: 96, w: 256, h: 344, color: "#64748B", fill: "#F8FAFC",
+     label: [{text: "Reaper laptop: Studio", size: 14, weight: 700}]}
+  - {id: daw, type: box, x: 616, y: 152, w: 224, h: 216,
+     label: [{text: "Reaper", size: 15}, {text: "OSA Virtual Soundcard", size: 12}]}
+  - {id: ctl, type: box, x: 616, y: 384, w: 224, h: 40, color: "#2563EB", fill: "#EFF6FF",
+     label: [{text: "OSA Controller", size: 15}]}
+  - {id: switch, type: box, x: 428, y: 520, w: 208, h: 64,
+     label: [{text: "Network switch or router", size: 15}, {text: "1 gigabit", size: 12}]}
+
+edges:
+  - {from: wing, to: send,
+     label: [{text: USB, size: 13}], labelAt: [156, 176]}
+  - {from: send, to: daw, fromSide: right, toSide: left, toSlot: 0.1852,
+     label: [{text: 48 channels, size: 13}], labelAt: [532, 176]}
+  - {from: daw, to: listen, fromSide: left, fromSlot: 0.8148, toSide: right,
+     label: [{text: stereo mix, size: 13}], labelAt: [532, 312]}
+  - {from: listen, to: obs, fromSide: left, toSide: right}
+  - {from: obs, to: yt, fromSide: left, toSide: right}
+  - {from: stage, to: switch, kind: cable, fromSide: bottom, toSide: left}
+  - {from: studio, to: switch, kind: cable, fromSide: bottom, toSide: right}
+
+legend: {x: 16, y: 616, w: 336, order: [data, cable], labels: {data: "Audio, and who gets it", cable: "Network cable, which carries all of this"}}

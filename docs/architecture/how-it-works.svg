@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="752" viewBox="0 0 1280 752" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif">
+<title>How OpenStage Audio works</title><defs>
+<marker id="m_data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1E293B"/></marker>
+<marker id="m_control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563EB"/></marker>
+<marker id="m_alert" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#DC2626"/></marker>
+<marker id="m_sync" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+<marker id="m_deploy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+<marker id="m_telemetry" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0891B2"/></marker>
+<marker id="m_async" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7C3AED"/></marker>
+<marker id="m_optional" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94A3B8"/></marker>
+<marker id="m_repair" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#C2410C"/></marker>
+</defs>
+<rect width="1280" height="752" fill="#FFFFFF"/>
+<text x="40.0" y="44.0" text-anchor="start" font-size="22" font-weight="700" fill="#1E293B">How OpenStage Audio works</text>
+<text x="40.0" y="69.5" text-anchor="start" font-size="13" font-weight="400" fill="#64748B">The console&#x27;s channels go to the DAW, and the DAW&#x27;s stereo mix goes to the stream, over an ordinary network</text>
+<rect x="168" y="96" width="992" height="488" rx="14" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="8 4"/>
+<text x="184.0" y="129.0" text-anchor="start" font-size="14" font-weight="700" fill="#1E293B">Computers with the same system code</text>
+<rect x="184" y="240" width="184" height="176" rx="14" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+<text x="200.0" y="273.0" text-anchor="start" font-size="14" font-weight="700" fill="#1E293B">Console laptop</text>
+<rect x="496" y="240" width="232" height="328" rx="14" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+<text x="512.0" y="273.0" text-anchor="start" font-size="14" font-weight="700" fill="#1E293B">Reaper laptop</text>
+<rect x="840" y="240" width="304" height="176" rx="14" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+<text x="856.0" y="273.0" text-anchor="start" font-size="14" font-weight="700" fill="#1E293B">Streaming computer</text>
+<rect x="512" y="112" width="200" height="80" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
+<text x="612.0" y="142.5" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">OSA Controller</text>
+<text x="612.0" y="157.5" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">patches, names, problems</text>
+<text x="612.0" y="172.5" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">on any of the computers</text>
+<rect x="16" y="304" width="104" height="80" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+<text x="68.0" y="342.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">WING</text>
+<text x="68.0" y="357.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">console</text>
+<rect x="200" y="304" width="152" height="80" rx="10" fill="#FFFFFF" stroke="#1E293B" stroke-width="1.5"/>
+<text x="276.0" y="342.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">osa-send</text>
+<text x="276.0" y="357.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">sends every channel</text>
+<rect x="512" y="304" width="200" height="80" rx="10" fill="#FFFFFF" stroke="#1E293B" stroke-width="1.5"/>
+<text x="612.0" y="334.5" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">OSA Virtual Soundcard</text>
+<text x="612.0" y="349.5" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">a sound card for the DAW</text>
+<text x="612.0" y="364.5" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">48 inputs, 2 outputs</text>
+<rect x="512" y="472" width="200" height="80" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+<text x="612.0" y="502.5" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">Reaper</text>
+<text x="612.0" y="517.5" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">records every channel</text>
+<text x="612.0" y="532.5" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">and makes the mix</text>
+<rect x="856" y="304" width="168" height="80" rx="10" fill="#FFFFFF" stroke="#1E293B" stroke-width="1.5"/>
+<text x="940.0" y="342.0" text-anchor="middle" font-size="15" font-weight="700" fill="#1E293B">osa-listen</text>
+<text x="940.0" y="357.0" text-anchor="middle" font-size="12" font-weight="400" fill="#64748B">plays the mix</text>
+<image x="1074.0" y="322.0" width="44" height="44" href="data:image/svg+xml;base64,PHN2ZyBmaWxsPSIjMzAyRTMxIiByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU+T0JTIFN0dWRpbzwvdGl0bGU+PHBhdGggZD0iTTEyLDI0QzUuMzgzLDI0LDAsMTguNjE3LDAsMTJTNS4zODMsMCwxMiwwczEyLDUuMzgzLDEyLDEyUzE4LjYxNywyNCwxMiwyNHogTTEyLDEuMTA5IEM1Ljk5NSwxLjEwOSwxLjExLDUuOTk1LDEuMTEsMTJDMS4xMSwxOC4wMDUsNS45OTUsMjIuODksMTIsMjIuODlTMjIuODksMTguMDA1LDIyLjg5LDEyQzIyLjg5LDUuOTk1LDE4LjAwNSwxLjEwOSwxMiwxLjEwOXogTTYuMTgyLDUuOTljMC4zNTItMS42OTgsMS41MDMtMy4yMjksMy4wNS0zLjk5NmMtMC4yNjksMC4yNzMtMC41OTUsMC40ODMtMC44NDQsMC43OGMtMS4wMiwxLjEtMS40OCwyLjY5Mi0xLjE5OSw0LjE1NiBjMC4zNTUsMi4yMzUsMi40NTUsNC4wNiw0LjczMiw0LjAyOGMxLjc2NSwwLjA3OSwzLjQ4NS0wLjkzNyw0LjM0OC0yLjQ2OGMxLjg0OCwwLjA2MywzLjY0NSwxLjAxNyw0LjcsMi41NDggYzAuNTQsMC43OTksMC45NjIsMS43MzYsMC45OTEsMi43MTFjLTAuMzQyLTEuMjk1LTEuMjAyLTIuNDQ2LTIuMzc1LTMuMDk1Yy0xLjEzNS0wLjYzOS0yLjUyOS0wLjgwMi0zLjc3Mi0wLjQyNSBjLTEuNTYsMC40NDgtMi44NDksMS43MjMtMy4yOTMsMy4yOTNjLTAuMzc3LDEuMjUtMC4yMTYsMi42MjgsMC4zNzcsMy43NzJjLTAuODI1LDEuNDI5LTIuMzE1LDIuNDQ5LTMuOTMyLDIuNzU2IGMtMS4yNDQsMC4yNjEtMi41NTEsMC4wNTktMy43MDktMC40NjRjMS4wMzYsMC4zMDIsMi4xNjEsMC4zNTUsMy4xOTEtMC4wMTFjMS4zODEtMC40NTcsMi41MjItMS41NjcsMy4wMjQtMi45MzUgYzAuNTU2LTEuNDksMC4zNDUtMy4yNjEtMC41OTEtNC41NGMtMC43LTEuMDA3LTEuODAzLTEuNzE3LTMuMDAyLTEuOTY5Yy0wLjM4LTAuMDY4LTAuNzY0LTAuMDk4LTEuMTQ4LTAuMTM0IGMtMC42MTEtMS4yMzEtMC44MzQtMi42Ni0wLjUyOC0zLjk5Nkw2LjE4Miw1Ljk5eiIvPjwvc3ZnPg==" xlink:href="data:image/svg+xml;base64,PHN2ZyBmaWxsPSIjMzAyRTMxIiByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU+T0JTIFN0dWRpbzwvdGl0bGU+PHBhdGggZD0iTTEyLDI0QzUuMzgzLDI0LDAsMTguNjE3LDAsMTJTNS4zODMsMCwxMiwwczEyLDUuMzgzLDEyLDEyUzE4LjYxNywyNCwxMiwyNHogTTEyLDEuMTA5IEM1Ljk5NSwxLjEwOSwxLjExLDUuOTk1LDEuMTEsMTJDMS4xMSwxOC4wMDUsNS45OTUsMjIuODksMTIsMjIuODlTMjIuODksMTguMDA1LDIyLjg5LDEyQzIyLjg5LDUuOTk1LDE4LjAwNSwxLjEwOSwxMiwxLjEwOXogTTYuMTgyLDUuOTljMC4zNTItMS42OTgsMS41MDMtMy4yMjksMy4wNS0zLjk5NmMtMC4yNjksMC4yNzMtMC41OTUsMC40ODMtMC44NDQsMC43OGMtMS4wMiwxLjEtMS40OCwyLjY5Mi0xLjE5OSw0LjE1NiBjMC4zNTUsMi4yMzUsMi40NTUsNC4wNiw0LjczMiw0LjAyOGMxLjc2NSwwLjA3OSwzLjQ4NS0wLjkzNyw0LjM0OC0yLjQ2OGMxLjg0OCwwLjA2MywzLjY0NSwxLjAxNyw0LjcsMi41NDggYzAuNTQsMC43OTksMC45NjIsMS43MzYsMC45OTEsMi43MTFjLTAuMzQyLTEuMjk1LTEuMjAyLTIuNDQ2LTIuMzc1LTMuMDk1Yy0xLjEzNS0wLjYzOS0yLjUyOS0wLjgwMi0zLjc3Mi0wLjQyNSBjLTEuNTYsMC40NDgtMi44NDksMS43MjMtMy4yOTMsMy4yOTNjLTAuMzc3LDEuMjUtMC4yMTYsMi42MjgsMC4zNzcsMy43NzJjLTAuODI1LDEuNDI5LTIuMzE1LDIuNDQ5LTMuOTMyLDIuNzU2IGMtMS4yNDQsMC4yNjEtMi41NTEsMC4wNTktMy43MDktMC40NjRjMS4wMzYsMC4zMDIsMi4xNjEsMC4zNTUsMy4xOTEtMC4wMTFjMS4zODEtMC40NTcsMi41MjItMS41NjcsMy4wMjQtMi45MzUgYzAuNTU2LTEuNDksMC4zNDUtMy4yNjEtMC41OTEtNC41NGMtMC43LTEuMDA3LTEuODAzLTEuNzE3LTMuMDAyLTEuOTY5Yy0wLjM4LTAuMDY4LTAuNzY0LTAuMDk4LTEuMTQ4LTAuMTM0IGMtMC42MTEtMS4yMzEtMC44MzQtMi42Ni0wLjUyOC0zLjk5Nkw2LjE4Miw1Ljk5eiIvPjwvc3ZnPg=="/>
+<text x="1096.0" y="381.0" text-anchor="middle" font-size="13" font-weight="600" fill="#1E293B">OBS Studio</text>
+<image x="1196.0" y="324.0" width="40" height="40" href="data:image/svg+xml;base64,PHN2ZyBmaWxsPSIjRkYwMDAwIiByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU+WW91VHViZTwvdGl0bGU+PHBhdGggZD0iTTIzLjQ5OCA2LjE4NmEzLjAxNiAzLjAxNiAwIDAgMC0yLjEyMi0yLjEzNkMxOS41MDUgMy41NDUgMTIgMy41NDUgMTIgMy41NDVzLTcuNTA1IDAtOS4zNzcuNTA1QTMuMDE3IDMuMDE3IDAgMCAwIC41MDIgNi4xODZDMCA4LjA3IDAgMTIgMCAxMnMwIDMuOTMuNTAyIDUuODE0YTMuMDE2IDMuMDE2IDAgMCAwIDIuMTIyIDIuMTM2YzEuODcxLjUwNSA5LjM3Ni41MDUgOS4zNzYuNTA1czcuNTA1IDAgOS4zNzctLjUwNWEzLjAxNSAzLjAxNSAwIDAgMCAyLjEyMi0yLjEzNkMyNCAxNS45MyAyNCAxMiAyNCAxMnMwLTMuOTMtLjUwMi01LjgxNHpNOS41NDUgMTUuNTY4VjguNDMyTDE1LjgxOCAxMmwtNi4yNzMgMy41Njh6Ii8+PC9zdmc+" xlink:href="data:image/svg+xml;base64,PHN2ZyBmaWxsPSIjRkYwMDAwIiByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU+WW91VHViZTwvdGl0bGU+PHBhdGggZD0iTTIzLjQ5OCA2LjE4NmEzLjAxNiAzLjAxNiAwIDAgMC0yLjEyMi0yLjEzNkMxOS41MDUgMy41NDUgMTIgMy41NDUgMTIgMy41NDVzLTcuNTA1IDAtOS4zNzcuNTA1QTMuMDE3IDMuMDE3IDAgMCAwIC41MDIgNi4xODZDMCA4LjA3IDAgMTIgMCAxMnMwIDMuOTMuNTAyIDUuODE0YTMuMDE2IDMuMDE2IDAgMCAwIDIuMTIyIDIuMTM2YzEuODcxLjUwNSA5LjM3Ni41MDUgOS4zNzYuNTA1czcuNTA1IDAgOS4zNzctLjUwNWEzLjAxNSAzLjAxNSAwIDAgMCAyLjEyMi0yLjEzNkMyNCAxNS45MyAyNCAxMiAyNCAxMnMwLTMuOTMtLjUwMi01LjgxNHpNOS41NDUgMTUuNTY4VjguNDMyTDE1LjgxOCAxMmwtNi4yNzMgMy41Njh6Ii8+PC9zdmc+"/>
+<text x="1216.0" y="379.0" text-anchor="middle" font-size="13" font-weight="600" fill="#1E293B">Live stream</text>
+<rect x="16" y="616" width="361.6" height="88" rx="8" fill="#FFFFFF" stroke="#CBD5E1"/>
+<text x="28" y="634" font-size="11" font-weight="700" fill="#1E293B">Legend</text>
+<line x1="30" y1="652" x2="74" y2="652" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<text x="82" y="656" font-size="11" fill="#1E293B">Audio, straight from computer to computer</text>
+<line x1="30" y1="670" x2="74" y2="670" stroke="#C2410C" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#m_repair)"/>
+<text x="82" y="674" font-size="11" fill="#1E293B">“Send that again”, for packets that got lost</text>
+<line x1="30" y1="688" x2="74" y2="688" stroke="#2563EB" stroke-width="2" stroke-dasharray="8 4" marker-end="url(#m_control)"/>
+<text x="82" y="692" font-size="11" fill="#1E293B">Instructions, signed with the system code</text>
+<text x="1240.0" y="734.0" text-anchor="end" font-size="10" font-weight="400" fill="#64748B">Logos of OBS Studio and YouTube: Simple Icons (CC0)</text>
+<polyline points="120,344.0 200,344.0" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<rect x="129.9" y="317.5" width="28.3" height="17.0" fill="#FFFFFF" fill-opacity="0.92" rx="3"/>
+<text x="144.0" y="331.5" text-anchor="middle" font-size="13" font-weight="400" fill="#1E293B">USB</text>
+<polyline points="352,328.0 512,328.0" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<rect x="390.8" y="303.5" width="82.4" height="17.0" fill="#FFFFFF" fill-opacity="0.92" rx="3"/>
+<text x="432.0" y="317.5" text-anchor="middle" font-size="13" font-weight="400" fill="#1E293B">48 channels</text>
+<polyline points="512,360.0 352,360.0" fill="none" stroke="#C2410C" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#m_repair)"/>
+<polyline points="562.0,384 562.0,472" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<rect x="567.0" y="419.5" width="62.1" height="17.0" fill="#FFFFFF" fill-opacity="0.92" rx="3"/>
+<text x="598.0" y="433.5" text-anchor="middle" font-size="13" font-weight="400" fill="#1E293B">channels</text>
+<polyline points="662.0,472 662.0,384" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<rect x="667.9" y="419.5" width="28.3" height="17.0" fill="#FFFFFF" fill-opacity="0.92" rx="3"/>
+<text x="682.0" y="433.5" text-anchor="middle" font-size="13" font-weight="400" fill="#1E293B">mix</text>
+<polyline points="712,328.0 856,328.0" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<rect x="746.2" y="303.5" width="75.6" height="17.0" fill="#FFFFFF" fill-opacity="0.92" rx="3"/>
+<text x="784.0" y="317.5" text-anchor="middle" font-size="13" font-weight="400" fill="#1E293B">stereo mix</text>
+<polyline points="856,360.0 712,360.0" fill="none" stroke="#C2410C" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#m_repair)"/>
+<polyline points="1024,344.0 1074.0,344.0" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<polyline points="1118.0,344.0 1196.0,344.0" fill="none" stroke="#1E293B" stroke-width="2" marker-end="url(#m_data)"/>
+<polyline points="512,152.0 329.2,152.0 329.2,304" fill="none" stroke="#2563EB" stroke-width="2" stroke-dasharray="8 4" marker-end="url(#m_control)"/>
+<polyline points="682.0,192 682.0,304" fill="none" stroke="#2563EB" stroke-width="2" stroke-dasharray="8 4" marker-end="url(#m_control)"/>
+<polyline points="712,152.0 1007.2,152.0 1007.2,304" fill="none" stroke="#2563EB" stroke-width="2" stroke-dasharray="8 4" marker-end="url(#m_control)"/>
+</svg>

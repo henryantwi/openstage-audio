@@ -1,0 +1,38 @@
+canvas: {width: 944, height: 752}
+title: "Setup 3: recording, with a backup"
+subtitle: "Two laptops record the same channels. If one fails, the other has everything."
+edgeKinds:
+  cable: {color: "#94A3B8", width: 3, both: true, legend: "Network cable"}
+
+elements:
+  - {id: wing, type: box, x: 16, y: 232, w: 104, h: 80,
+     label: [{text: "WING", size: 15}, {text: "console", size: 12}]}
+  - {id: stage, type: group, x: 192, y: 176, w: 208, h: 232, color: "#64748B", fill: "#F8FAFC",
+     label: [{text: "Console laptop: Stage", size: 14, weight: 700}]}
+  - {id: send, type: box, x: 208, y: 232, w: 176, h: 80,
+     label: [{text: "osa-send", size: 15}, {text: "48 channels of the WING", size: 12}]}
+  - {id: ctl, type: box, x: 208, y: 344, w: 176, h: 40, color: "#2563EB", fill: "#EFF6FF",
+     label: [{text: "OSA Controller", size: 15}]}
+  - {id: a, type: group, x: 632, y: 96, w: 240, h: 184, color: "#64748B", fill: "#F8FAFC",
+     label: [{text: "Reaper laptop: Studio", size: 14, weight: 700}]}
+  - {id: dawa, type: box, x: 648, y: 152, w: 208, h: 96,
+     label: [{text: "Reaper", size: 15}, {text: "OSA Virtual Soundcard", size: 12}]}
+  - {id: b, type: group, x: 632, y: 328, w: 240, h: 184, color: "#64748B", fill: "#F8FAFC",
+     label: [{text: "Backup laptop: Backup", size: 14, weight: 700}]}
+  - {id: dawb, type: box, x: 648, y: 384, w: 208, h: 96,
+     label: [{text: "Reaper", size: 15}, {text: "OSA Virtual Soundcard", size: 12}]}
+  - {id: switch, type: box, x: 208, y: 544, w: 176, h: 64,
+     label: [{text: "Network switch", size: 15}, {text: "1 gigabit", size: 12}]}
+
+edges:
+  - {from: wing, to: send,
+     label: [{text: USB, size: 13}], labelAt: [156, 256]}
+  - {from: send, to: dawa, fromSide: right, fromSlot: 0.3, toSide: left, toSlot: 0.5, via: [[488, 256], [488, 200]],
+     label: [{text: 48 channels, size: 13}], labelAt: [568, 188]}
+  - {from: send, to: dawb, fromSide: right, fromSlot: 0.7, toSide: left, toSlot: 0.5, via: [[488, 288], [488, 432]],
+     label: [{text: 48 channels, size: 13}], labelAt: [568, 420]}
+  - {from: stage, to: switch, kind: cable, fromSide: bottom, toSide: top}
+  - {from: switch, to: a, kind: cable, fromSide: right, fromSlot: 0.75, toSide: right, via: [[912, 592], [912, 188]]}
+  - {from: switch, to: b, kind: cable, fromSide: right, fromSlot: 0.25, toSide: bottom}
+
+legend: {x: 16, y: 640, w: 336, order: [data, cable], labels: {data: "Audio, and who gets it", cable: "Network cable, which carries all of this"}}
